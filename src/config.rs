@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CONFIG_DIR_NAME: &str = ".Plorn";
+const CONFIG_DIR_NAME: &str = ".Doven";
 const LEGACY_CONFIG_DIR_NAME: &str = ".kubernetes-dashboard";
 const CONFIG_FILE_NAME: &str = "config.yaml";
 const DEFAULT_NAMESPACE: &str = "all";
@@ -29,7 +29,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Loads `~/.Plorn/config.yaml` (using the platform home directory),
+    /// Loads `~/.Doven/config.yaml` (using the platform home directory),
     /// migrating a legacy `~/.kubernetes-dashboard/config.yaml` when present and
     /// creating the directory and default file when missing.
     pub fn load_or_create() -> Self {
@@ -220,7 +220,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "plorn-config-test-{}-{nanos}-{tag}",
+            "doven-config-test-{}-{nanos}-{tag}",
             std::process::id()
         ))
     }

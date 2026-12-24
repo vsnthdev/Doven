@@ -23,7 +23,7 @@ use gpui::{
 };
 use gpui_platform::application;
 
-actions!(plorn, [Quit]);
+actions!(doven, [Quit, HideWindow]);
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -2846,64 +2846,143 @@ fn launch_window_bounds(saved: Option<(f32, f32)>, cx: &App) -> Bounds<Pixels> {
     Bounds::centered_at(visible.center(), size(px(width), px(height)))
 }
 
+/// Sets the Dock / Cmd-Tab icon at runtime for raw executables launched from
+/// `cargo run` or `target/debug/Doven`. A bundled `.app` uses `AppIcon.icns`
+/// via `Info.plist` instead.
+#[cfg(target_os = "macos")]
+fn apply_macos_app_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    static ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let data = NSData::with_bytes(ICON_PNG);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: called on the main thread during app startup.
+    unsafe {
+        app.setApplicationIconImage(Some(&image));
+    }
+}
+
+// Hides the current window without closing it or quitting the app, so the
+// polling task keeps running and the app stays in the Dock. Clicking the Dock
+// icon later triggers the application reopen handler, which brings it back.
+#[cfg(target_os = "macos")]
+thread_local! {
+    static HIDDEN_APP_WINDOW: RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+fn hide_app_window() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(window) = app.keyWindow().or_else(|| app.mainWindow()) {
+        window.orderOut(None);
+        HIDDEN_APP_WINDOW.with(|slot| *slot.borrow_mut() = Some(window));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn show_app_window() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let hidden = HIDDEN_APP_WINDOW.with(|slot| slot.borrow_mut().take());
+    if let Some(window) = hidden {
+        window.makeKeyAndOrderFront(None);
+    }
+    app.activate();
+}
+
 fn main() {
-    application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
-            cx.set_window_appearance(Some(WindowAppearance::Dark));
-            let config = Rc::new(RefCell::new(Config::load_or_create()));
+    let app = application().with_quit_mode(QuitMode::LastWindowClosed);
+    app.on_reopen(|cx| {
+        #[cfg(target_os = "macos")]
+        show_app_window();
+        cx.refresh_windows();
+        cx.activate(true);
+    });
+    app.run(|cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        apply_macos_app_icon();
+        cx.set_window_appearance(Some(WindowAppearance::Dark));
+        let config = Rc::new(RefCell::new(Config::load_or_create()));
 
-            let config_for_quit = config.clone();
-            cx.on_action(move |_: &Quit, cx| {
-                config_for_quit.borrow().save_now();
-                cx.quit();
-            });
-
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-            cx.set_menus([Menu::new("Plorn").items([MenuItem::action("Quit Plorn", Quit)])]);
-
-            let bounds = launch_window_bounds(config.borrow().window_size(), cx);
-
-            #[cfg(target_os = "macos")]
-            let titlebar = Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
-                traffic_light_position: None,
-            });
-            // On Windows, `appears_transparent` makes GPUI remove the native
-            // caption (WM_NCCALCSIZE) while keeping borderless resize hit
-            // testing, so the app paints its own merged titlebar controls.
-            #[cfg(target_os = "windows")]
-            let titlebar = Some(TitlebarOptions {
-                title: Some("Plorn".into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            });
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let titlebar = Some(TitlebarOptions {
-                title: Some("Plorn".into()),
-                ..Default::default()
-            });
-
-            let window_config = config.clone();
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar,
-                    // The header drags the window itself from GPUI mouse events.
-                    // Letting AppKit own titlebar drags makes it steal drags that
-                    // start inside the search box (breaking text selection) and
-                    // on macOS 27 `start_window_move()` does not move the window.
-                    app_owns_titlebar_drag: cfg!(target_os = "macos"),
-                    is_resizable: true,
-                    window_min_size: Some(size(px(MIN_WINDOW_W), px(MIN_WINDOW_H))),
-                    ..Default::default()
-                },
-                move |window, cx| cx.new(|cx| ClusterDashboard::new(window, window_config, cx)),
-            )
-            .detach_and_log_err(cx);
-            cx.activate(true);
+        let config_for_quit = config.clone();
+        cx.on_action(move |_: &Quit, cx| {
+            config_for_quit.borrow().save_now();
+            cx.quit();
         });
+        #[cfg(target_os = "macos")]
+        cx.on_action(|_: &HideWindow, _cx| hide_app_window());
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", HideWindow, None),
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus([Menu::new("Doven").items([MenuItem::action("Quit Doven", Quit)])]);
+
+        let bounds = launch_window_bounds(config.borrow().window_size(), cx);
+
+        #[cfg(target_os = "macos")]
+        let titlebar = Some(TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: None,
+        });
+        // On Windows, `appears_transparent` makes GPUI remove the native
+        // caption (WM_NCCALCSIZE) while keeping borderless resize hit
+        // testing, so the app paints its own merged titlebar controls.
+        #[cfg(target_os = "windows")]
+        let titlebar = Some(TitlebarOptions {
+            title: Some("Doven".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        });
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let titlebar = Some(TitlebarOptions {
+            title: Some("Doven".into()),
+            ..Default::default()
+        });
+
+        let window_config = config.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar,
+                // The header drags the window itself from GPUI mouse events.
+                // Letting AppKit own titlebar drags makes it steal drags that
+                // start inside the search box (breaking text selection) and
+                // on macOS 27 `start_window_move()` does not move the window.
+                app_owns_titlebar_drag: cfg!(target_os = "macos"),
+                is_resizable: true,
+                window_min_size: Some(size(px(MIN_WINDOW_W), px(MIN_WINDOW_H))),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| ClusterDashboard::new(window, window_config, cx)),
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
 }
 
 #[cfg(test)]
