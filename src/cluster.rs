@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    process::Command,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::Mutex,
 };
 
 use serde::Deserialize;
@@ -306,18 +309,12 @@ pub fn fetch_cluster_snapshot(context: &str) -> Result<ClusterSnapshot, String> 
     )
 }
 
+/// Absolute path to a working `kubectl` discovered via the platform fallback
+/// search below, cached so steady-state polling does not re-probe directories.
+static KUBECTL_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 fn run_kubectl(args: &[&str]) -> Result<String, String> {
-    let binary = std::env::var("KUBECTL_BIN").unwrap_or_else(|_| "kubectl".to_string());
-    let output = match Command::new(&binary).args(args).output() {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Command::new("/usr/local/bin/kubectl")
-                .args(args)
-                .output()
-                .map_err(|error| format!("Failed to run kubectl: {error}"))?
-        }
-        Err(error) => return Err(format!("Failed to run kubectl: {error}")),
-    };
+    let output = run_kubectl_command(args)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -330,6 +327,154 @@ fn run_kubectl(args: &[&str]) -> Result<String, String> {
 
     String::from_utf8(output.stdout)
         .map_err(|error| format!("kubectl output was not UTF-8: {error}"))
+}
+
+fn run_kubectl_command(args: &[&str]) -> Result<Output, String> {
+    // 1. Explicit override always wins.
+    if let Some(binary) = std::env::var("KUBECTL_BIN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        return kubectl_command(Path::new(&binary), args)
+            .output()
+            .map_err(|error| format!("Failed to run kubectl: {error}"));
+    }
+
+    // 2. Previously resolved fallback path, if it still works (a Winget
+    //    upgrade can replace the versioned package directory underneath us).
+    if let Some(path) = cached_kubectl_path() {
+        match kubectl_command(&path, args).output() {
+            Ok(output) => return Ok(output),
+            Err(error) if error.kind() == ErrorKind::NotFound => clear_cached_kubectl_path(),
+            Err(error) => return Err(format!("Failed to run kubectl: {error}")),
+        }
+    }
+
+    // 3. Bare `kubectl` via the inherited PATH.
+    match kubectl_command(Path::new("kubectl"), args).output() {
+        Ok(output) => return Ok(output),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Failed to run kubectl: {error}")),
+    }
+
+    // 4. Platform-specific well-known install locations. This is what makes
+    //    Winget installs work when this process inherited a stale PATH.
+    for path in kubectl_fallback_paths() {
+        if !path.is_file() {
+            continue;
+        }
+        match kubectl_command(&path, args).output() {
+            Ok(output) => {
+                set_cached_kubectl_path(&path);
+                return Ok(output);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("Failed to run kubectl: {error}")),
+        }
+    }
+
+    Err(
+        "Failed to run kubectl: could not find kubectl; install it (e.g. `winget install Kubernetes.kubectl`) or set KUBECTL_BIN"
+            .to_string(),
+    )
+}
+
+fn kubectl_command(binary: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(binary);
+    command.args(args);
+    // kubectl is a console binary; without this a console window flashes on
+    // every poll from the Windows GUI app.
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn kubectl_fallback_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let winget = local_app_data.join("Microsoft").join("WinGet");
+            paths.push(winget.join("Links").join("kubectl.exe"));
+            // Portable package installs live under versioned directories such
+            // as `Kubernetes.kubectl_Microsoft.Kubernetes_<version>_x64__<id>`.
+            if let Ok(entries) = std::fs::read_dir(winget.join("Packages")) {
+                let mut packages: Vec<PathBuf> = entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name.to_ascii_lowercase().starts_with("kubernetes.kubectl")
+                            })
+                    })
+                    .collect();
+                packages.sort();
+                for package in packages {
+                    paths.push(package.join("kubectl.exe"));
+                }
+            }
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            paths.push(
+                PathBuf::from(program_files)
+                    .join("Docker")
+                    .join("Docker")
+                    .join("resources")
+                    .join("bin")
+                    .join("kubectl.exe"),
+            );
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            paths.push(
+                PathBuf::from(program_data)
+                    .join("chocolatey")
+                    .join("bin")
+                    .join("kubectl.exe"),
+            );
+        }
+        if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+            paths.push(
+                PathBuf::from(user_profile)
+                    .join("scoop")
+                    .join("shims")
+                    .join("kubectl.exe"),
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        paths.push(PathBuf::from("/usr/local/bin/kubectl"));
+        paths.push(PathBuf::from("/opt/homebrew/bin/kubectl"));
+    }
+
+    paths
+}
+
+fn cached_kubectl_path() -> Option<PathBuf> {
+    KUBECTL_PATH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn set_cached_kubectl_path(path: &Path) {
+    *KUBECTL_PATH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.to_path_buf());
+}
+
+fn clear_cached_kubectl_path() {
+    *KUBECTL_PATH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 fn sum_resource(
