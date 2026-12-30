@@ -3,23 +3,28 @@ mod config;
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
+    io::{BufRead, BufReader},
+    process::Child,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use cluster::{
-    ClusterSnapshot, ServiceBox, current_context, fetch_cluster_snapshot, format_cpu_cores,
-    format_cpu_limit, format_cpu_used, format_memory_total, format_memory_used, format_percent,
+    ClusterSnapshot, LogStream, ServiceBox, current_context, fetch_cluster_snapshot,
+    format_cpu_cores, format_cpu_limit, format_cpu_used, format_memory_total, format_memory_used,
+    format_percent, restart_service, spawn_service_log_stream,
 };
-use config::Config;
+use config::{CardSize, Config};
 use gpui::{
-    App, Bounds, BoxShadow, ClipboardItem, Context, Div, Element, ElementId, FocusHandle,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, KeyBinding, KeyDownEvent, LayoutId,
-    LineCap, LineJoin, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, PathStyle, Pixels, Point, QuitMode, Rgba, ShapedLine, SharedString, StrokeOptions,
-    Style, Task, TextAlign, TextRun, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowControlArea, WindowOptions, actions, anchored, canvas, deferred, div, fill,
-    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
+    FocusHandle, FontWeight, GlobalElementId, Hsla, InspectorElementId, KeyBinding, KeyDownEvent,
+    LayoutId, LineCap, LineJoin, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, PathStyle, Pixels, Point, QuitMode, Rgba, ScrollEvent, ScrollHandle,
+    ShapedLine, SharedString, Stateful, StrokeOptions, Style, Task, TextAlign, TextRun,
+    TitlebarOptions, WeakEntity, Window, WindowAppearance, WindowBounds, WindowControlArea,
+    WindowHandle, WindowOptions, actions, anchored, canvas, deferred, div, fill, linear_color_stop,
+    linear_gradient, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use gpui_platform::application;
 
@@ -108,6 +113,20 @@ const CPU_COLOR: u32 = 0x22D3EE;
 const CPU_COLOR_LIGHT: u32 = 0x38BDF8;
 const MEM_COLOR: u32 = 0xA78BFA;
 const MEM_COLOR_LIGHT: u32 = 0xC4B5FD;
+const WARN_COLOR: u32 = 0xF59E0B;
+const WARN_COLOR_LIGHT: u32 = 0xFCD34D;
+const CRITICAL_COLOR: u32 = 0xFB7185;
+const CRITICAL_COLOR_LIGHT: u32 = 0xFED7DE;
+const WARN_THRESHOLD: f32 = 0.75;
+const CRITICAL_THRESHOLD: f32 = 0.90;
+const DROP_TARGET_COLOR: u32 = 0x38BDF8;
+
+const WIDE_IDENTITY_FRACTION: f32 = 0.36;
+const WIDE_COLUMN_GAP: f32 = 14.0;
+const FOCUS_PAD_X: f32 = 18.0;
+const FOCUS_PAD_Y: f32 = 16.0;
+const FOCUS_PANEL_GAP: f32 = 12.0;
+const FOCUS_PANEL_PAD: f32 = 12.0;
 
 // ---------------------------------------------------------------------------
 // View state
@@ -132,6 +151,43 @@ struct ClusterDashboard {
     search_edited_at: Instant,
     started_at: Instant,
     window_drag: Rc<RefCell<WindowDragState>>,
+    hovered_card: Option<String>,
+    card_gesture: CardGesture,
+    card_bounds: Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>,
+    log_windows: Rc<RefCell<HashMap<String, Option<WindowHandle<LogsWindow>>>>>,
+}
+
+/// Pointer-driven card interaction. While a gesture is active, a window-level
+/// element (`CardGestureTracker`) keeps receiving move/up events even when the
+/// pointer leaves the original card.
+#[derive(Debug, Clone)]
+enum CardGesture {
+    None,
+    PendingDrag {
+        key: String,
+        origin: Point<Pixels>,
+    },
+    Dragging {
+        key: String,
+        target: Option<String>,
+    },
+    Resizing {
+        key: String,
+        origin: Point<Pixels>,
+        origin_w: f32,
+        origin_h: f32,
+        cell_w: f32,
+        columns: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CardSlot {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    size: CardSize,
 }
 
 impl ClusterDashboard {
@@ -157,6 +213,10 @@ impl ClusterDashboard {
             search_edited_at: Instant::now(),
             started_at: Instant::now(),
             window_drag: Rc::new(RefCell::new(WindowDragState::default())),
+            hovered_card: None,
+            card_gesture: CardGesture::None,
+            card_bounds: Rc::new(RefCell::new(Vec::new())),
+            log_windows: Rc::new(RefCell::new(HashMap::new())),
         };
 
         // Persist the window size while resizing (debounced), and flush it
@@ -245,6 +305,252 @@ impl ClusterDashboard {
             Err(error) => {
                 self.menu_open = false;
                 self.error = Some(error);
+            }
+        }
+    }
+
+    fn schedule_config_save(&mut self, cx: &mut Context<Self>) {
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WINDOW_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |view, _| view.config.borrow().save_now());
+        }));
+    }
+
+    fn set_card_size(&mut self, key: &str, size: CardSize, cx: &mut Context<Self>) {
+        if self.config.borrow().layout_locked() {
+            return;
+        }
+        let changed = self.config.borrow_mut().set_card_size(key, size);
+        if changed {
+            self.schedule_config_save(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_card_focus(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.config.borrow().layout_locked() {
+            return;
+        }
+        let current = self.config.borrow().card_size(key);
+        let target = if current == CardSize::Large {
+            CardSize::Compact
+        } else {
+            CardSize::Large
+        };
+        self.set_card_size(key, target, cx);
+    }
+
+    fn toggle_layout_lock(&mut self, cx: &mut Context<Self>) {
+        self.finish_card_gesture(true, cx);
+        let next_locked = !self.config.borrow().layout_locked();
+        let changed = self.config.borrow_mut().set_layout_locked(next_locked);
+        if changed {
+            self.config.borrow().save_now();
+            if next_locked {
+                self.hovered_card = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn open_logs_window(&mut self, namespace: &str, service_name: &str, cx: &mut Context<Self>) {
+        let key = format!("{namespace}/{service_name}");
+        let existing = self.log_windows.borrow().get(&key).copied();
+        if let Some(existing) = existing {
+            if let Some(handle) = existing {
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+                {
+                    return;
+                }
+            } else {
+                // Window is still being created; ignore extra clicks.
+                return;
+            }
+            self.log_windows.borrow_mut().remove(&key);
+        }
+        self.log_windows.borrow_mut().insert(key.clone(), None);
+
+        let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+        #[cfg(target_os = "macos")]
+        let titlebar = Some(TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: None,
+        });
+        #[cfg(not(target_os = "macos"))]
+        let titlebar = Some(TitlebarOptions {
+            title: Some(format!("Logs · {key}").into()),
+            ..Default::default()
+        });
+        let namespace_owned = namespace.to_string();
+        let service_owned = service_name.to_string();
+        let logs_config = self.config.clone();
+        let font_family = logs_config.borrow().log_font_family().to_string();
+        let text_size = logs_config.borrow().log_font_size();
+        let task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar,
+                app_owns_titlebar_drag: cfg!(target_os = "macos"),
+                is_resizable: true,
+                window_min_size: Some(size(px(540.0), px(360.0))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let entity = cx.new(|cx| {
+                    LogsWindow::new(
+                        namespace_owned,
+                        service_owned,
+                        font_family,
+                        text_size,
+                        logs_config,
+                        cx,
+                    )
+                });
+                let focus = entity.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                entity
+            },
+        );
+        let log_windows = self.log_windows.clone();
+        let key_for_task = key;
+        cx.spawn(async move |_this, _cx| match task.await {
+            Ok(handle) => {
+                log_windows.borrow_mut().insert(key_for_task, Some(handle));
+            }
+            Err(_) => {
+                log_windows.borrow_mut().remove(&key_for_task);
+            }
+        })
+        .detach();
+    }
+
+    fn begin_card_drag(&mut self, key: &str, origin: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.config.borrow().layout_locked() {
+            return;
+        }
+        self.menu_open = false;
+        self.card_gesture = CardGesture::PendingDrag {
+            key: key.to_string(),
+            origin,
+        };
+        cx.notify();
+    }
+
+    fn begin_card_resize(
+        &mut self,
+        key: &str,
+        origin: Point<Pixels>,
+        cell_w: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.borrow().layout_locked() {
+            return;
+        }
+        let bounds = self
+            .card_bounds
+            .borrow()
+            .iter()
+            .find(|(bound_key, _)| bound_key == key)
+            .map(|(_, bounds)| bounds.clone());
+        let Some(bounds) = bounds else {
+            return;
+        };
+        self.menu_open = false;
+        self.card_gesture = CardGesture::Resizing {
+            key: key.to_string(),
+            origin,
+            origin_w: bounds.size.width.as_f32(),
+            origin_h: bounds.size.height.as_f32(),
+            cell_w,
+            columns: self.grid_columns.max(1),
+        };
+        cx.notify();
+    }
+
+    fn card_at_position(&self, position: Point<Pixels>, exclude: Option<&str>) -> Option<String> {
+        self.card_bounds
+            .borrow()
+            .iter()
+            .find(|(key, bounds)| Some(key.as_str()) != exclude && bounds.contains(&position))
+            .map(|(key, _)| key.clone())
+    }
+
+    fn on_card_mouse_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let gesture = self.card_gesture.clone();
+        match gesture {
+            CardGesture::None => {}
+            CardGesture::PendingDrag { key, origin } => {
+                if position.relative_to(&origin).magnitude() >= DRAG_THRESHOLD_PX {
+                    self.card_gesture = CardGesture::Dragging { key, target: None };
+                    cx.notify();
+                }
+            }
+            CardGesture::Dragging { key, target } => {
+                let hit = self.card_at_position(position, Some(&key));
+                if hit != target {
+                    self.card_gesture = CardGesture::Dragging { key, target: hit };
+                    cx.notify();
+                }
+            }
+            CardGesture::Resizing {
+                key,
+                origin,
+                origin_w,
+                origin_h,
+                cell_w,
+                columns,
+            } => {
+                let delta = position.relative_to(&origin);
+                let size = resized_card_size(
+                    delta.x.as_f32(),
+                    delta.y.as_f32(),
+                    origin_w,
+                    origin_h,
+                    cell_w,
+                    columns,
+                );
+                if self.config.borrow().card_size(&key) != size {
+                    self.config.borrow_mut().set_card_size(&key, size);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn finish_card_gesture(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let gesture = std::mem::replace(&mut self.card_gesture, CardGesture::None);
+        match gesture {
+            CardGesture::None => {}
+            CardGesture::PendingDrag { .. } => {
+                cx.notify();
+            }
+            CardGesture::Dragging { key, target } => {
+                if commit {
+                    if let Some(target) = target {
+                        let services: Vec<ServiceBox> = self
+                            .snapshot
+                            .as_ref()
+                            .map(|snapshot| snapshot.services.clone())
+                            .unwrap_or_default();
+                        let current_order = self.config.borrow().card_order().to_vec();
+                        let mut order = full_card_order(&services, &current_order);
+                        let reordered = move_card_before(&mut order, &key, &target);
+                        let changed = reordered && self.config.borrow_mut().set_card_order(order);
+                        if changed {
+                            self.config.borrow().save_now();
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            CardGesture::Resizing { .. } => {
+                if commit {
+                    self.config.borrow().save_now();
+                }
+                cx.notify();
             }
         }
     }
@@ -844,6 +1150,82 @@ impl Element for WindowDragTracker {
     }
 }
 
+/// Window-level mouse listener for card gestures so drag/resize tracking keeps
+/// working when the pointer moves outside the originating card.
+struct CardGestureTracker {
+    entity: WeakEntity<ClusterDashboard>,
+}
+
+impl Element for CardGestureTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(0.0).into();
+        style.size.height = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let entity = self.entity.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, _phase, _window, cx| {
+            let entity = entity.clone();
+            let _ = entity.update(cx, |this, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    if !matches!(this.card_gesture, CardGesture::None) {
+                        this.finish_card_gesture(true, cx);
+                    }
+                } else {
+                    this.on_card_mouse_move(event.position, cx);
+                }
+            });
+        });
+        let entity = self.entity.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, _phase, _window, cx| {
+            if event.button != MouseButton::Left {
+                return;
+            }
+            let entity = entity.clone();
+            let _ = entity.update(cx, |this, cx| this.finish_card_gesture(true, cx));
+        });
+    }
+}
+
 struct SearchTextLayout {
     line: ShapedLine,
     bounds: Bounds<Pixels>,
@@ -1264,6 +1646,179 @@ fn grid_card_width(content_w: f32, columns: usize) -> f32 {
         .max(1.0)
 }
 
+/// `Wide` needs two columns; in a single-column window it renders (and packs)
+/// like a compact card instead of showing half-width or overflowing.
+fn effective_card_size(size: CardSize, columns: usize) -> CardSize {
+    if columns < 2 && size == CardSize::Wide {
+        CardSize::Compact
+    } else {
+        size
+    }
+}
+
+/// Packs service cards onto a column grid with mixed spans. Cards are placed in
+/// order at the first free slot that fits their span, which lets a Large card
+/// occupy a 2x2 block while smaller cards fill the remaining slots beside it.
+fn layout_cards(
+    sizes: &[CardSize],
+    columns: usize,
+    cell_w: f32,
+    gap: f32,
+    row_h: f32,
+) -> (Vec<CardSlot>, f32) {
+    let cols = columns.max(1);
+    let mut occupied: Vec<Vec<bool>> = Vec::new();
+    let mut slots = Vec::with_capacity(sizes.len());
+    let mut max_row = 0usize;
+
+    for size in sizes {
+        let size = effective_card_size(*size, cols);
+        let col_span = size.columns().min(cols);
+        let row_span = size.rows();
+
+        let col;
+        let mut row = 0usize;
+        'search: loop {
+            while occupied.len() < row + row_span {
+                occupied.push(vec![false; cols]);
+            }
+            for candidate_col in 0..=cols - col_span {
+                let free = (row..row + row_span)
+                    .all(|r| (candidate_col..candidate_col + col_span).all(|c| !occupied[r][c]));
+                if free {
+                    col = candidate_col;
+                    break 'search;
+                }
+            }
+            row += 1;
+        }
+        for r in row..row + row_span {
+            for c in col..col + col_span {
+                occupied[r][c] = true;
+            }
+        }
+        max_row = max_row.max(row + row_span);
+        slots.push(CardSlot {
+            left: col as f32 * (cell_w + gap),
+            top: row as f32 * (row_h + gap),
+            width: col_span as f32 * cell_w + (col_span - 1) as f32 * gap,
+            height: row_span as f32 * row_h + (row_span - 1) as f32 * gap,
+            size,
+        });
+    }
+
+    let total_h = if slots.is_empty() {
+        0.0
+    } else {
+        max_row as f32 * (row_h + gap) - gap
+    };
+    (slots, total_h)
+}
+
+/// Maps the pointer delta while dragging a card's bottom-right corner to the
+/// nearest size preset relative to where the drag began.
+fn resized_card_size(
+    delta_w: f32,
+    delta_h: f32,
+    origin_w: f32,
+    origin_h: f32,
+    cell_w: f32,
+    columns: usize,
+) -> CardSize {
+    let desired_w = origin_w + delta_w;
+    let desired_h = origin_h + delta_h;
+    let wants_two_rows = desired_h >= SERVICE_H * 1.5 + GRID_GAP * 0.5;
+    let wants_two_cols = columns >= 2 && desired_w >= cell_w * 1.5 + GRID_GAP * 0.5;
+    if wants_two_rows {
+        CardSize::Large
+    } else if wants_two_cols {
+        CardSize::Wide
+    } else {
+        CardSize::Compact
+    }
+}
+
+fn card_key(service: &ServiceBox) -> String {
+    format!("{}/{}", service.namespace, service.name)
+}
+
+/// Full display order across every service: saved order first (restricted to
+/// services that still exist), then unseen services in snapshot order.
+fn full_card_order(services: &[ServiceBox], saved_order: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for key in saved_order {
+        if services.iter().any(|service| card_key(service) == *key) && !order.contains(key) {
+            order.push(key.clone());
+        }
+    }
+    for service in services {
+        let key = card_key(service);
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    order
+}
+
+/// Moves `moved` so it sits immediately before `target` in the full order.
+fn move_card_before(order: &mut Vec<String>, moved: &str, target: &str) -> bool {
+    if moved == target {
+        return false;
+    }
+    let Some(from) = order.iter().position(|key| key == moved) else {
+        return false;
+    };
+    let Some(target_index) = order.iter().position(|key| key == target) else {
+        return false;
+    };
+    let key = order.remove(from);
+    let insert_at = if from < target_index {
+        target_index - 1
+    } else {
+        target_index
+    };
+    order.insert(insert_at, key);
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UsageSeverity {
+    Normal,
+    Warning,
+    Critical,
+}
+
+fn usage_severity(fraction: f32) -> UsageSeverity {
+    if fraction >= CRITICAL_THRESHOLD {
+        UsageSeverity::Critical
+    } else if fraction >= WARN_THRESHOLD {
+        UsageSeverity::Warning
+    } else {
+        UsageSeverity::Normal
+    }
+}
+
+/// Returns `(bar_accent, bar_light, percent_text)` for a metric at a severity.
+fn severity_colors(
+    severity: UsageSeverity,
+    accent: Rgba,
+    accent_light: Rgba,
+) -> (Rgba, Rgba, Rgba) {
+    match severity {
+        UsageSeverity::Normal => (accent, accent_light, accent),
+        UsageSeverity::Warning => (
+            rgb(WARN_COLOR),
+            rgb(WARN_COLOR_LIGHT),
+            rgb(WARN_COLOR_LIGHT),
+        ),
+        UsageSeverity::Critical => (
+            rgb(CRITICAL_COLOR),
+            rgb(CRITICAL_COLOR_LIGHT),
+            rgb(0xFECDD3),
+        ),
+    }
+}
+
 fn stat_card(
     width: f32,
     label: &'static str,
@@ -1503,6 +2058,7 @@ struct MetricLine {
     bar_width: f32,
     marker_left: Option<f32>,
     has_limit: bool,
+    fraction: f32,
 }
 
 fn metric_line(
@@ -1522,6 +2078,7 @@ fn metric_line(
             bar_width: 0.0,
             marker_left: None,
             has_limit: false,
+            fraction: 0.0,
         };
     }
 
@@ -1545,6 +2102,7 @@ fn metric_line(
             bar_width,
             marker_left,
             has_limit: true,
+            fraction,
         }
     } else {
         let total_text = match request {
@@ -1558,26 +2116,108 @@ fn metric_line(
             bar_width: 0.0,
             marker_left: None,
             has_limit: false,
+            fraction: 0.0,
         }
     }
 }
 
-fn resource_row(
+fn metric_bar(
+    bar_width: f32,
+    marker_left: Option<f32>,
+    track_color: Rgba,
+    accent: Rgba,
+    accent_light: Rgba,
+    bar_height: f32,
+) -> impl IntoElement {
+    div()
+        .h(px(bar_height))
+        .w_full()
+        .relative()
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .h(px(bar_height))
+                .w_full()
+                .rounded_full()
+                .bg(track_color)
+                .overflow_hidden()
+                .child(div().h_full().w(px(bar_width.max(0.0))).rounded_full().bg(
+                    linear_gradient(
+                        90.,
+                        linear_color_stop(accent, 0.0),
+                        linear_color_stop(accent_light, 1.0),
+                    ),
+                )),
+        )
+        .when_some(marker_left, |track, left| {
+            track.child(
+                div()
+                    .absolute()
+                    .top(px(-2.0))
+                    .left(px(left))
+                    .w(px(1.5))
+                    .h(px(bar_height + 4.0))
+                    .rounded_full()
+                    .bg(rgba(0xFFFFFF80)),
+            )
+        })
+}
+
+fn compact_metric_row(
     label: &'static str,
     line: MetricLine,
     accent: Rgba,
     accent_light: Rgba,
 ) -> impl IntoElement {
-    let percent_color = if line.has_limit {
-        accent
+    let MetricLine {
+        used_text,
+        total_text,
+        percent_text,
+        bar_width,
+        marker_left,
+        has_limit,
+        fraction,
+    } = line;
+    let severity = if has_limit {
+        usage_severity(fraction)
+    } else {
+        UsageSeverity::Normal
+    };
+    let (bar_accent, bar_light, severity_percent) = severity_colors(severity, accent, accent_light);
+    let percent_color = if has_limit {
+        severity_percent
     } else {
         rgb(0x64748B)
     };
-    let track_color = if line.has_limit {
+    let track_color = if has_limit {
         rgba(0xFFFFFF0F)
     } else {
         rgba(0xFFFFFF0A)
     };
+    let mut pill = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(9.5))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(percent_color)
+                .child(percent_text),
+        );
+    if has_limit {
+        pill = pill
+            .px(px(5.0))
+            .py(px(1.0))
+            .bg(bar_accent.opacity(0.14))
+            .border_1()
+            .border_color(bar_accent.opacity(0.24));
+    }
 
     div()
         .flex()
@@ -1585,7 +2225,7 @@ fn resource_row(
         .gap(px(4.0))
         .child(
             div()
-                .h(px(14.0))
+                .h(px(15.0))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1609,7 +2249,7 @@ fn resource_row(
                                 .line_height(px(14.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0xE8EEF8))
-                                .child(line.used_text),
+                                .child(used_text),
                         )
                         .child(
                             div()
@@ -1617,65 +2257,364 @@ fn resource_row(
                                 .text_size(px(10.5))
                                 .line_height(px(14.0))
                                 .text_color(rgb(0x7C8BA5))
-                                .child(line.total_text),
+                                .child(total_text),
+                        )
+                        .child(div().w(px(48.0)).flex().justify_end().child(pill)),
+                ),
+        )
+        .child(metric_bar(
+            bar_width,
+            marker_left,
+            track_color,
+            bar_accent,
+            bar_light,
+            6.0,
+        ))
+}
+
+fn focus_metric_panel(
+    label: &'static str,
+    line: MetricLine,
+    accent: Rgba,
+    accent_light: Rgba,
+    request_text: String,
+) -> impl IntoElement {
+    let MetricLine {
+        used_text,
+        total_text,
+        percent_text,
+        bar_width,
+        marker_left,
+        has_limit,
+        fraction,
+    } = line;
+    let severity = if has_limit {
+        usage_severity(fraction)
+    } else {
+        UsageSeverity::Normal
+    };
+    let (bar_accent, bar_light, severity_percent) = severity_colors(severity, accent, accent_light);
+    let percent_color = if has_limit {
+        severity_percent
+    } else {
+        rgb(0x64748B)
+    };
+    let pill_accent = if has_limit { bar_accent } else { rgb(0x64748B) };
+    let track_color = if has_limit {
+        rgba(0xFFFFFF12)
+    } else {
+        rgba(0xFFFFFF0A)
+    };
+    let mut pill = div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded_full()
+        .bg(pill_accent.opacity(0.15))
+        .border_1()
+        .border_color(pill_accent.opacity(0.28))
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(10.0))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(percent_color)
+                .child(percent_text),
+        );
+    if !has_limit {
+        pill = pill.bg(rgba(0xFFFFFF0A)).border_color(rgba(0xFFFFFF10));
+    }
+
+    div()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .px(px(FOCUS_PANEL_PAD))
+        .py(px(8.0))
+        .rounded(px(12.0))
+        .bg(rgba(0xFFFFFF06))
+        .border_1()
+        .border_color(rgba(0xFFFFFF0E))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_baseline()
+                        .gap(px(7.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(9.5))
+                                .line_height(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x8A98B0))
+                                .child(label),
                         )
                         .child(
-                            div().w(px(42.0)).flex().justify_end().child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(percent_color)
-                                    .child(line.percent_text),
-                            ),
+                            div()
+                                .truncate()
+                                .text_size(px(9.5))
+                                .line_height(px(12.0))
+                                .text_color(rgb(0x64748B))
+                                .child(request_text),
                         ),
+                )
+                .child(pill),
+        )
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(6.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family("Menlo")
+                        .text_size(px(17.0))
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF8FAFC))
+                        .child(used_text),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(rgb(0x7C8BA5))
+                        .child(total_text),
+                ),
+        )
+        .child(metric_bar(
+            bar_width,
+            marker_left,
+            track_color,
+            bar_accent,
+            bar_light,
+            7.0,
+        ))
+}
+
+fn focus_footer(pod_keys: &[String]) -> impl IntoElement {
+    let mut footer = div()
+        .h(px(20.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(8.5))
+                .line_height(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0x64748B))
+                .child("PODS"),
+        );
+    if pod_keys.is_empty() {
+        footer = footer.child(
+            div()
+                .text_size(px(10.0))
+                .line_height(px(13.0))
+                .text_color(rgb(0x64748B))
+                .child("no matching pods"),
+        );
+    } else {
+        for key in pod_keys.iter().take(3) {
+            let name = key
+                .split_once('/')
+                .map(|(_, name)| name)
+                .unwrap_or(key.as_str());
+            footer = footer.child(
+                div()
+                    .flex_none()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(rgba(0xFFFFFF0B))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF0F))
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(9.0))
+                            .line_height(px(11.0))
+                            .text_color(rgb(0xA8B4C8))
+                            .child(name.to_string()),
+                    ),
+            );
+        }
+        if pod_keys.len() > 3 {
+            footer = footer.child(
+                div()
+                    .flex_none()
+                    .font_family("Menlo")
+                    .text_size(px(9.0))
+                    .line_height(px(11.0))
+                    .text_color(rgb(0x64748B))
+                    .child(format!("+{}", pod_keys.len() - 3)),
+            );
+        }
+    }
+    footer
+}
+
+fn card_header(namespace: String, service_type: String, namespace_tint: Rgba) -> impl IntoElement {
+    div()
+        .h(px(13.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().size(px(6.0)).rounded_full().bg(namespace_tint))
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(9.5))
+                        .line_height(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(namespace_tint)
+                        .child(namespace),
                 ),
         )
         .child(
             div()
-                .h(px(6.0))
-                .w_full()
-                .relative()
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(0.0))
-                        .h(px(6.0))
-                        .w_full()
-                        .rounded_full()
-                        .bg(track_color)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(line.bar_width.max(0.0)))
-                                .rounded_full()
-                                .bg(linear_gradient(
-                                    90.,
-                                    linear_color_stop(accent, 0.0),
-                                    linear_color_stop(accent_light, 1.0),
-                                )),
-                        ),
-                )
-                .when_some(line.marker_left, |track, left| {
-                    track.child(
-                        div()
-                            .absolute()
-                            .top(px(-2.0))
-                            .left(px(left))
-                            .w(px(1.5))
-                            .h(px(10.0))
-                            .rounded_full()
-                            .bg(rgba(0xFFFFFF80)),
-                    )
-                }),
+                .text_size(px(8.5))
+                .line_height(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0x64748B))
+                .child(service_type.to_uppercase()),
         )
 }
 
-fn service_card(service: ServiceBox, index: usize, width: f32) -> impl IntoElement {
-    let inner_w = (width - 32.0).max(1.0);
+fn size_glyph(size: CardSize, color: Rgba) -> impl IntoElement {
+    let (inner_w, inner_h) = match size {
+        CardSize::Compact => (5.0, 5.0),
+        CardSize::Wide => (9.0, 5.0),
+        CardSize::Large => (9.0, 8.0),
+    };
+    div()
+        .relative()
+        .w(px(11.0))
+        .h(px(10.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(color.opacity(0.5))
+        .child(
+            div()
+                .absolute()
+                .left(px(0.5))
+                .bottom(px(0.5))
+                .w(px(inner_w))
+                .h(px(inner_h))
+                .rounded(px(1.0))
+                .bg(color),
+        )
+}
+
+fn card_size_button(
+    key: String,
+    target: CardSize,
+    active: bool,
+    cx: &mut Context<ClusterDashboard>,
+) -> Stateful<Div> {
+    let key_for_click = key.clone();
+    let id = SharedString::from(format!("size-{key}-{}", target.as_str()));
+    let mut button = div()
+        .id(id)
+        .size(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(0xFFFFFF24)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_card_size(&key_for_click, target, cx);
+        }));
+    if active {
+        button = button.bg(rgba(0xFFFFFF1F));
+    }
+    button.child(size_glyph(
+        target,
+        if active { rgb(0xF5F7FA) } else { rgb(0x94A3B8) },
+    ))
+}
+
+fn grip_icon(color: Rgba) -> impl IntoElement {
+    let dot = || div().size(px(2.0)).rounded_full().bg(color);
+    let column = || {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(1.5))
+            .child(dot())
+            .child(dot())
+            .child(dot())
+    };
+    div().flex().gap(px(1.5)).child(column()).child(column())
+}
+
+fn resize_grip(color: Rgba) -> impl IntoElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            let ox = bounds.origin.x.as_f32();
+            let oy = bounds.origin.y.as_f32();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let stroke = 1.2;
+            let mut builder =
+                PathBuilder::stroke(px(stroke)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: stroke,
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                }));
+            builder.move_to(point(px(ox + w * 0.4), px(oy + h)));
+            builder.line_to(point(px(ox + w), px(oy + h * 0.4)));
+            builder.move_to(point(px(ox + w * 0.68), px(oy + h)));
+            builder.line_to(point(px(ox + w), px(oy + h * 0.68)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(11.0))
+}
+
+fn service_card(
+    service: ServiceBox,
+    key: String,
+    configured_size: CardSize,
+    slot: CardSlot,
+    hovered: bool,
+    dragging: bool,
+    is_drop_target: bool,
+    layout_locked: bool,
+    cx: &mut Context<ClusterDashboard>,
+) -> Stateful<Div> {
+    let width = slot.width;
+    let height = slot.height;
+    let size = slot.size;
     let ServiceBox {
         namespace,
         name,
@@ -1697,6 +2636,21 @@ fn service_card(service: ServiceBox, index: usize, width: f32) -> impl IntoEleme
         if pod_count == 1 { "pod" } else { "pods" }
     );
 
+    let (inner_w, wide_left_w) = match size {
+        CardSize::Compact => ((width - 32.0).max(1.0), 0.0),
+        CardSize::Wide => {
+            let left = (width * WIDE_IDENTITY_FRACTION).clamp(120.0, 220.0);
+            let right = (width - 32.0 - left - WIDE_COLUMN_GAP).max(1.0);
+            (right, left)
+        }
+        CardSize::Large => {
+            // CPU and MEM panels stack vertically at full card width, so each
+            // metric bar gets the entire inner width.
+            let inner = (width - 2.0 * FOCUS_PAD_X - 2.0 * FOCUS_PANEL_PAD).max(1.0);
+            (inner, 0.0)
+        }
+    };
+
     let cpu_line = metric_line(
         cpu_used_cores,
         cpu_limit_cores,
@@ -1716,14 +2670,259 @@ fn service_card(service: ServiceBox, index: usize, width: f32) -> impl IntoEleme
         format_memory_total,
     );
 
-    div()
-        .id(("service", index))
+    let cpu_request_text = if !has_workloads {
+        "no matching pods".to_string()
+    } else {
+        match cpu_request_cores {
+            Some(request) => format!("request {}", format_cpu_limit(request)),
+            None => "no request set".to_string(),
+        }
+    };
+    let memory_request_text = if !has_workloads {
+        "no matching pods".to_string()
+    } else {
+        match memory_request_bytes {
+            Some(request) => format!("request {}", format_memory_total(request)),
+            None => "no request set".to_string(),
+        }
+    };
+
+    let cpu_severity = if cpu_line.has_limit {
+        usage_severity(cpu_line.fraction)
+    } else {
+        UsageSeverity::Normal
+    };
+    let memory_severity = if memory_line.has_limit {
+        usage_severity(memory_line.fraction)
+    } else {
+        UsageSeverity::Normal
+    };
+    let overall_severity = cpu_severity.max(memory_severity);
+
+    let normal_border = match overall_severity {
+        UsageSeverity::Critical => rgb(CRITICAL_COLOR).opacity(0.42),
+        UsageSeverity::Warning => rgb(WARN_COLOR).opacity(0.30),
+        UsageSeverity::Normal if size == CardSize::Large => rgba(0xFFFFFF1F),
+        UsageSeverity::Normal => rgba(0xFFFFFF0F),
+    };
+    let border_color = if is_drop_target {
+        rgb(DROP_TARGET_COLOR).opacity(0.85)
+    } else if dragging {
+        rgba(0xFFFFFF30)
+    } else {
+        normal_border
+    };
+    let mut shadows: Vec<BoxShadow> = Vec::new();
+    if is_drop_target {
+        shadows.push(
+            BoxShadow::new(
+                px(0.0),
+                px(0.0),
+                rgb(DROP_TARGET_COLOR).opacity(0.30).into(),
+            )
+            .blur_radius(px(22.0)),
+        );
+    } else if overall_severity == UsageSeverity::Critical {
+        shadows.push(
+            BoxShadow::new(px(0.0), px(0.0), rgb(CRITICAL_COLOR).opacity(0.16).into())
+                .blur_radius(px(20.0)),
+        );
+    } else if size == CardSize::Large {
+        shadows
+            .push(BoxShadow::new(px(0.0), px(12.0), rgba(0x00000080).into()).blur_radius(px(28.0)));
+    }
+
+    let pod_pill = |large: bool| {
+        div()
+            .flex_none()
+            .px(px(if large { 9.0 } else { 7.0 }))
+            .py(px(if large { 3.0 } else { 2.0 }))
+            .rounded_full()
+            .bg(rgba(0xFFFFFF08))
+            .border_1()
+            .border_color(rgba(0xFFFFFF0D))
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(if large { 10.5 } else { 9.5 }))
+                    .line_height(px(if large { 13.0 } else { 11.0 }))
+                    .text_color(rgb(0x94A3B8))
+                    .child(pod_label.clone()),
+            )
+    };
+
+    let mut content = div().size_full().flex().flex_col();
+    match size {
+        CardSize::Compact => {
+            content = content
+                .px(px(16.0))
+                .py(px(12.0))
+                .child(card_header(
+                    namespace.clone(),
+                    service_type.clone(),
+                    namespace_tint,
+                ))
+                .child(
+                    div()
+                        .h(px(22.0))
+                        .mt(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div().flex_1().overflow_hidden().child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(15.0))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xF8FAFC))
+                                    .child(name.clone()),
+                            ),
+                        )
+                        .child(pod_pill(false)),
+                )
+                .child(div().h(px(7.0)))
+                .child(compact_metric_row(
+                    "CPU",
+                    cpu_line,
+                    rgb(CPU_COLOR),
+                    rgb(CPU_COLOR_LIGHT),
+                ))
+                .child(div().h(px(6.0)))
+                .child(compact_metric_row(
+                    "MEM",
+                    memory_line,
+                    rgb(MEM_COLOR),
+                    rgb(MEM_COLOR_LIGHT),
+                ));
+        }
+        CardSize::Wide => {
+            content = content
+                .px(px(16.0))
+                .py(px(13.0))
+                .child(card_header(
+                    namespace.clone(),
+                    service_type.clone(),
+                    namespace_tint,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(WIDE_COLUMN_GAP))
+                        .child(
+                            div()
+                                .w(px(wide_left_w))
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(18.0))
+                                        .line_height(px(22.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xF8FAFC))
+                                        .child(name.clone()),
+                                )
+                                .child(pod_pill(false)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .child(compact_metric_row(
+                                    "CPU",
+                                    cpu_line,
+                                    rgb(CPU_COLOR),
+                                    rgb(CPU_COLOR_LIGHT),
+                                ))
+                                .child(compact_metric_row(
+                                    "MEM",
+                                    memory_line,
+                                    rgb(MEM_COLOR),
+                                    rgb(MEM_COLOR_LIGHT),
+                                )),
+                        ),
+                );
+        }
+        CardSize::Large => {
+            content = content
+                .px(px(FOCUS_PAD_X))
+                .py(px(FOCUS_PAD_Y))
+                .child(card_header(
+                    namespace.clone(),
+                    service_type.clone(),
+                    namespace_tint,
+                ))
+                .child(
+                    div()
+                        .h(px(30.0))
+                        .mt(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div().flex_1().overflow_hidden().child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(21.0))
+                                    .line_height(px(26.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xF8FAFC))
+                                    .child(name.clone()),
+                            ),
+                        )
+                        .child(pod_pill(true)),
+                )
+                .child(div().h(px(10.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(FOCUS_PANEL_GAP))
+                        .child(focus_metric_panel(
+                            "CPU",
+                            cpu_line,
+                            rgb(CPU_COLOR),
+                            rgb(CPU_COLOR_LIGHT),
+                            cpu_request_text,
+                        ))
+                        .child(focus_metric_panel(
+                            "MEM",
+                            memory_line,
+                            rgb(MEM_COLOR),
+                            rgb(MEM_COLOR_LIGHT),
+                            memory_request_text,
+                        )),
+                )
+                .child(div().h(px(8.0)))
+                .child(focus_footer(&pod_keys));
+        }
+    }
+
+    let hover_key = key.clone();
+    let drag_key = key.clone();
+    let resize_key = key.clone();
+    let log_namespace = namespace.clone();
+    let log_service = name.clone();
+    let mut root = div()
+        .id(SharedString::from(format!("card-{key}")))
+        .relative()
+        .overflow_hidden()
         .w(px(width))
-        .h(px(SERVICE_H))
-        .flex()
-        .flex_col()
-        .px(px(16.0))
-        .py(px(13.0))
+        .h(px(height))
         .rounded(px(16.0))
         .bg(linear_gradient(
             180.,
@@ -1731,95 +2930,132 @@ fn service_card(service: ServiceBox, index: usize, width: f32) -> impl IntoEleme
             linear_color_stop(rgba(0xFFFFFF03), 1.0),
         ))
         .border_1()
-        .border_color(rgba(0xFFFFFF0F))
+        .border_color(border_color)
+        .shadow(shadows)
+        .opacity(if dragging { 0.55 } else { 1.0 })
+        .cursor(if layout_locked {
+            CursorStyle::PointingHand
+        } else if dragging {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        })
         .hover(|style| {
-            style.border_color(rgba(0xFFFFFF24)).bg(linear_gradient(
+            style.bg(linear_gradient(
                 180.,
                 linear_color_stop(rgba(0xFFFFFF14), 0.0),
                 linear_color_stop(rgba(0xFFFFFF06), 1.0),
             ))
         })
-        .child(
+        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+            if layout_locked {
+                return;
+            }
+            let changed = if *hovered {
+                if this.hovered_card.as_deref() == Some(hover_key.as_str()) {
+                    false
+                } else {
+                    this.hovered_card = Some(hover_key.clone());
+                    true
+                }
+            } else if this.hovered_card.as_deref() == Some(hover_key.as_str()) {
+                this.hovered_card = None;
+                true
+            } else {
+                false
+            };
+            if changed {
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                if this.config.borrow().layout_locked() {
+                    return;
+                }
+                if event.click_count >= 2 {
+                    this.toggle_card_focus(&drag_key, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                this.begin_card_drag(&drag_key, event.position, cx);
+            }),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.config.borrow().layout_locked() {
+                this.open_logs_window(&log_namespace, &log_service, cx);
+            }
+        }))
+        .child(content);
+
+    if !layout_locked && !dragging {
+        let mut overlay = div()
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(1.0))
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(rgba(0x05070CF5))
+            .border_1()
+            .border_color(rgba(0xFFFFFF1F))
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(4.0), rgba(0x00000080).into()).blur_radius(px(10.0)),
+            ]);
+        for target in [CardSize::Compact, CardSize::Wide, CardSize::Large] {
+            overlay = overlay.child(card_size_button(
+                key.clone(),
+                target,
+                configured_size == target,
+                cx,
+            ));
+        }
+        overlay = overlay.child(
             div()
-                .h(px(13.0))
+                .size(px(16.0))
                 .flex()
                 .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().size(px(6.0)).rounded_full().bg(namespace_tint))
-                        .child(
-                            div()
-                                .font_family("Menlo")
-                                .text_size(px(9.5))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(namespace_tint)
-                                .child(namespace),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(8.5))
-                        .line_height(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0x64748B))
-                        .child(service_type.to_uppercase()),
-                ),
-        )
-        .child(
+                .justify_center()
+                .cursor(CursorStyle::OpenHand)
+                .child(grip_icon(rgb(0x94A3B8))),
+        );
+        root = root.child(overlay);
+    }
+
+    if !layout_locked {
+        root = root.child(
             div()
-                .h(px(22.0))
-                .mt(px(2.0))
+                .id(SharedString::from(format!("resize-{key}")))
+                .absolute()
+                .bottom(px(1.0))
+                .right(px(1.0))
+                .size(px(18.0))
                 .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div().flex_1().overflow_hidden().child(
-                        div()
-                            .truncate()
-                            .text_size(px(15.0))
-                            .line_height(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xF8FAFC))
-                            .child(name),
-                    ),
+                .items_end()
+                .justify_end()
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let content_w =
+                            (window.viewport_size().width.as_f32() - 2.0 * PAGE_PAD_X).max(1.0);
+                        let cell_w = grid_card_width(content_w, this.grid_columns.max(1));
+                        this.begin_card_resize(&resize_key, event.position, cell_w, cx);
+                    }),
                 )
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(rgba(0xFFFFFF08))
-                        .border_1()
-                        .border_color(rgba(0xFFFFFF0D))
-                        .child(
-                            div()
-                                .font_family("Menlo")
-                                .text_size(px(9.5))
-                                .line_height(px(11.0))
-                                .text_color(rgb(0x94A3B8))
-                                .child(pod_label),
-                        ),
-                ),
-        )
-        .child(div().h(px(7.0)))
-        .child(resource_row(
-            "CPU",
-            cpu_line,
-            rgb(CPU_COLOR),
-            rgb(CPU_COLOR_LIGHT),
-        ))
-        .child(div().h(px(6.0)))
-        .child(resource_row(
-            "MEM",
-            memory_line,
-            rgb(MEM_COLOR),
-            rgb(MEM_COLOR_LIGHT),
-        ))
+                .child(resize_grip(if hovered || size == CardSize::Large {
+                    rgba(0x94A3B8)
+                } else {
+                    rgba(0x4B5B73)
+                })),
+        );
+    }
+
+    root
 }
 
 fn skeleton_card(width: f32) -> impl IntoElement {
@@ -2020,6 +3256,7 @@ impl Render for ClusterDashboard {
             ((content_w - SUMMARY_GAP * (summary_cols - 1) as f32) / summary_cols as f32).floor();
 
         let filter = self.filter.clone();
+        let layout_locked = self.config.borrow().layout_locked();
         let snapshot = self.snapshot.as_ref();
 
         // --- Header copy ------------------------------------------------------
@@ -2171,7 +3408,7 @@ impl Render for ClusterDashboard {
             .w(px(220.0))
             .h(px(26.0))
             .mt(px(SEARCH_TOP_MARGIN))
-            .mr(px(SEARCH_RIGHT_MARGIN))
+            .mr(px(8.0))
             .pl(px(10.0))
             .pr(if has_accessory { px(6.0) } else { px(10.0) })
             .flex()
@@ -2339,6 +3576,68 @@ impl Render for ClusterDashboard {
                     ),
             );
 
+        let lock_toggle = div()
+            .id("layout-lock")
+            .flex_none()
+            .occlude()
+            .h(px(26.0))
+            .px(px(9.0))
+            .mt(px(SEARCH_TOP_MARGIN))
+            .mr(px(SEARCH_RIGHT_MARGIN))
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .rounded_full()
+            .bg(rgb(0x000000))
+            .border_1()
+            .border_color(if layout_locked {
+                rgba(0xFFFFFF40)
+            } else {
+                rgba(0xFFFFFF1F)
+            })
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgba(0xFFFFFF40)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_layout_lock(cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if layout_locked {
+                        rgb(0xF5F7FA)
+                    } else {
+                        rgb(0x94A3B8)
+                    })
+                    .child("Lock"),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(24.0))
+                    .h(px(14.0))
+                    .rounded_full()
+                    .bg(if layout_locked {
+                        rgba(0xFFFFFF40)
+                    } else {
+                        rgba(0xFFFFFF1C)
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.0))
+                            .left(px(if layout_locked { 12.0 } else { 2.0 }))
+                            .size(px(10.0))
+                            .rounded_full()
+                            .bg(if layout_locked {
+                                rgb(0xF8FAFC)
+                            } else {
+                                rgb(0x7C8BA5)
+                            }),
+                    ),
+            );
+
         let header = div()
             .mt(px(PAGE_PAD_TOP))
             .h(px(TOP_BAR_H))
@@ -2347,7 +3646,8 @@ impl Render for ClusterDashboard {
             .flex()
             .items_center()
             .child(drag_region)
-            .child(search_box);
+            .child(search_box)
+            .child(lock_toggle);
 
         // --- Cluster capacity cards ---------------------------------------------
         let capacity = snapshot.map(|snap| &snap.capacity);
@@ -2469,29 +3769,30 @@ impl Render for ClusterDashboard {
             .child(headroom);
 
         // --- Service grid -------------------------------------------------------
-        let grid_content = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .content_start()
-            .gap(px(GRID_GAP));
+        let mut grid_area = div().w_full();
 
-        let grid_content = match snapshot {
+        match snapshot {
             Some(snap) => {
                 let query = self.search_query.trim();
-                let cards: Vec<ServiceBox> = snap
-                    .services
-                    .iter()
-                    .filter(|service| {
-                        service_matches_filters(
+                let saved_order = self.config.borrow().card_order().to_vec();
+                let ordered_keys = full_card_order(&snap.services, &saved_order);
+                let mut cards: Vec<ServiceBox> = Vec::new();
+                for key in ordered_keys {
+                    if let Some(service) = snap
+                        .services
+                        .iter()
+                        .find(|service| card_key(service) == key)
+                    {
+                        if service_matches_filters(
                             &service.name,
                             &service.namespace,
                             filter.as_deref(),
                             &query,
-                        )
-                    })
-                    .cloned()
-                    .collect();
+                        ) {
+                            cards.push(service.clone());
+                        }
+                    }
+                }
                 if cards.is_empty() {
                     let empty_message = if query.is_empty() {
                         "No services match the selected namespace.".to_string()
@@ -2503,7 +3804,7 @@ impl Render for ClusterDashboard {
                     } else {
                         format!("No services match \"{}\".", truncate_text(query, 40))
                     };
-                    grid_content.child(
+                    grid_area = grid_area.child(
                         div()
                             .w_full()
                             .h(px(160.0))
@@ -2520,28 +3821,90 @@ impl Render for ClusterDashboard {
                                     .text_color(rgb(0x94A3B8))
                                     .child(empty_message),
                             ),
-                    )
+                    );
                 } else {
-                    let mut grid_content = grid_content;
-                    for (index, service) in cards.into_iter().enumerate() {
-                        grid_content = grid_content.child(service_card(service, index, card_w));
+                    let sizes: Vec<CardSize> = cards
+                        .iter()
+                        .map(|service| self.config.borrow().card_size(&card_key(service)))
+                        .collect();
+                    let (slots, grid_h) =
+                        layout_cards(&sizes, columns, card_w, GRID_GAP, SERVICE_H);
+                    self.card_bounds.borrow_mut().clear();
+                    let drag_key = match &self.card_gesture {
+                        CardGesture::Dragging { key, .. } => Some(key.clone()),
+                        _ => None,
+                    };
+                    let drop_target = match &self.card_gesture {
+                        CardGesture::Dragging { target, .. } => target.clone(),
+                        _ => None,
+                    };
+                    let mut grid = div().relative().w_full().h(px(grid_h.max(1.0)));
+                    for (service, slot) in cards.into_iter().zip(slots.into_iter()) {
+                        let key = card_key(&service);
+                        let configured_size = self.config.borrow().card_size(&key);
+                        let hovered = self.hovered_card.as_deref() == Some(key.as_str());
+                        let dragging = drag_key.as_deref() == Some(key.as_str());
+                        let is_drop_target = drop_target.as_deref() == Some(key.as_str());
+                        let bounds_slot = self.card_bounds.clone();
+                        let key_for_bounds = key.clone();
+                        let card = service_card(
+                            service,
+                            key,
+                            configured_size,
+                            slot,
+                            hovered,
+                            dragging,
+                            is_drop_target,
+                            layout_locked,
+                            cx,
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    let mut entries = bounds_slot.borrow_mut();
+                                    if let Some(entry) = entries
+                                        .iter_mut()
+                                        .find(|(bound_key, _)| *bound_key == key_for_bounds)
+                                    {
+                                        entry.1 = bounds;
+                                    } else {
+                                        entries.push((key_for_bounds, bounds));
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .size_full(),
+                        )
+                        .absolute()
+                        .left(px(slot.left))
+                        .top(px(slot.top));
+                        grid = grid.child(card);
                     }
-                    grid_content
+                    grid_area = grid_area.child(grid);
                 }
             }
             None => {
                 if let Some(error) = self.error.clone() {
-                    grid_content.child(error_panel(error))
+                    grid_area = grid_area.child(error_panel(error));
                 } else {
-                    let mut grid_content = grid_content;
+                    let mut skeletons = div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .content_start()
+                        .gap(px(GRID_GAP));
                     let skeleton_count = columns * if columns == 2 { 4 } else { 3 };
                     for _ in 0..skeleton_count {
-                        grid_content = grid_content.child(skeleton_card(card_w));
+                        skeletons = skeletons.child(skeleton_card(card_w));
                     }
-                    grid_content
+                    grid_area = grid_area.child(skeletons);
                 }
             }
-        };
+        }
+        let grid_content = grid_area;
 
         // --- Namespace dropdown overlay -----------------------------------------
         let menu_overlay = if self.menu_open {
@@ -2822,6 +4185,869 @@ impl Render for ClusterDashboard {
         root.child(WindowDragTracker {
             state: self.window_drag.clone(),
         })
+        .child(CardGestureTracker {
+            entity: cx.weak_entity(),
+        })
+    }
+}
+
+const LOG_TAIL_LINES: usize = 100;
+const LOG_MAX_LINES: usize = 2000;
+const DEFAULT_LOG_FONT_SIZE: f32 = 11.0;
+const MIN_LOG_FONT_SIZE: f32 = 8.0;
+const MAX_LOG_FONT_SIZE: f32 = 22.0;
+const LOG_FONT_STEP: f32 = 1.0;
+#[cfg(target_os = "macos")]
+const LOGS_HEADER_H: f32 = 38.0;
+#[cfg(not(target_os = "macos"))]
+const LOGS_HEADER_H: f32 = 58.0;
+#[cfg(target_os = "macos")]
+const LOGS_HEADER_PAD_LEFT: f32 = TRAFFIC_LIGHT_INSET;
+#[cfg(not(target_os = "macos"))]
+const LOGS_HEADER_PAD_LEFT: f32 = 16.0;
+
+enum LogChunk {
+    Stdout(String),
+    Stderr(String),
+}
+
+struct LogEntry {
+    text: String,
+    is_error: bool,
+}
+
+/// Independent window showing a live `kubectl logs -f deploy/<service>` stream.
+struct LogsWindow {
+    namespace: String,
+    service_name: String,
+    font_family: String,
+    config: Rc<RefCell<Config>>,
+    lines: Vec<LogEntry>,
+    stream_ended: bool,
+    spawn_error: Option<String>,
+    last_updated: Option<Instant>,
+    scroll: ScrollHandle,
+    child: Rc<RefCell<Option<Child>>>,
+    stream_generation: u64,
+    restarting: bool,
+    action_status: Option<(String, bool)>,
+    log_font_size: f32,
+    selection: Option<(usize, usize)>,
+    selection_anchor: Option<usize>,
+    selecting: bool,
+    line_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    focus: FocusHandle,
+    copy_notice: Option<(String, Instant)>,
+    live_mode: bool,
+    window_drag: Rc<RefCell<WindowDragState>>,
+}
+
+impl LogsWindow {
+    fn new(
+        namespace: String,
+        service_name: String,
+        font_family: String,
+        text_size: f32,
+        config: Rc<RefCell<Config>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            namespace,
+            service_name,
+            font_family,
+            config,
+            lines: Vec::new(),
+            stream_ended: false,
+            spawn_error: None,
+            last_updated: None,
+            scroll: ScrollHandle::new(),
+            child: Rc::new(RefCell::new(None)),
+            stream_generation: 0,
+            restarting: false,
+            action_status: None,
+            log_font_size: text_size.clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE),
+            selection: None,
+            selection_anchor: None,
+            selecting: false,
+            line_bounds: Rc::new(RefCell::new(Vec::new())),
+            focus: cx.focus_handle(),
+            copy_notice: None,
+            live_mode: true,
+            window_drag: Rc::new(RefCell::new(WindowDragState::default())),
+        };
+        view.start_stream(cx);
+        // Keep relative timestamps and the restart-confirm timeout fresh.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(UI_TICK).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        view
+    }
+
+    fn start_stream(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut child) = self.child.borrow_mut().take() {
+            let _ = child.kill();
+        }
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        let generation = self.stream_generation;
+        self.lines.clear();
+        self.stream_ended = false;
+        self.spawn_error = None;
+        self.last_updated = None;
+        self.selection = None;
+        self.selection_anchor = None;
+        self.selecting = false;
+        self.scroll.scroll_to_bottom();
+
+        match spawn_service_log_stream(&self.namespace, &self.service_name, LOG_TAIL_LINES) {
+            Ok(LogStream {
+                child,
+                stdout,
+                stderr,
+            }) => {
+                *self.child.borrow_mut() = Some(child);
+                let (tx, rx) = async_channel::unbounded::<LogChunk>();
+                if let Some(stdout) = stdout {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stdout).lines() {
+                            match line {
+                                Ok(line) => {
+                                    if tx.send_blocking(LogChunk::Stdout(line)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                }
+                if let Some(stderr) = stderr {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines() {
+                            match line {
+                                Ok(line) => {
+                                    if tx.send_blocking(LogChunk::Stderr(line)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                }
+                drop(tx);
+
+                cx.spawn(async move |this, cx| {
+                    while let Ok(chunk) = rx.recv().await {
+                        let alive = this.update(cx, |view, cx| {
+                            if view.stream_generation != generation {
+                                return;
+                            }
+                            view.push_log_chunk(chunk);
+                            cx.notify();
+                        });
+                        if alive.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = this.update(cx, |view, cx| {
+                        if view.stream_generation != generation {
+                            return;
+                        }
+                        view.stream_ended = true;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.spawn_error = Some(error);
+                self.stream_ended = true;
+            }
+        }
+    }
+
+    fn push_log_chunk(&mut self, chunk: LogChunk) {
+        let (text, is_error) = match chunk {
+            LogChunk::Stdout(line) => (line, false),
+            LogChunk::Stderr(line) => (line, true),
+        };
+        if !is_error && text.trim().is_empty() {
+            return;
+        }
+        self.last_updated = Some(Instant::now());
+        self.lines.push(LogEntry { text, is_error });
+        if self.lines.len() > LOG_MAX_LINES {
+            let excess = self.lines.len() - LOG_MAX_LINES;
+            self.lines.drain(..excess);
+            if let Some((start, end)) = self.selection {
+                if end < excess {
+                    self.selection = None;
+                    self.selection_anchor = None;
+                } else {
+                    self.selection = Some((start.saturating_sub(excess), end - excess));
+                    self.selection_anchor = self
+                        .selection_anchor
+                        .map(|anchor| anchor.saturating_sub(excess));
+                }
+            }
+        }
+        if self.live_mode {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
+    fn toggle_live_mode(&mut self, cx: &mut Context<Self>) {
+        self.live_mode = !self.live_mode;
+        if self.live_mode {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn set_log_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let size = size.clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE);
+        if (self.log_font_size - size).abs() < f32::EPSILON {
+            return;
+        }
+        self.log_font_size = size;
+        let changed = self.config.borrow_mut().set_log_font_size(size);
+        if changed {
+            self.config.borrow().save_now();
+        }
+        if self.live_mode {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn adjust_log_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_log_font_size(self.log_font_size + delta, cx);
+    }
+
+    fn line_at_position(&self, position: Point<Pixels>) -> Option<usize> {
+        let bounds = self.line_bounds.borrow();
+        if bounds.is_empty() {
+            return None;
+        }
+        let y = position.y.as_f32();
+        for (index, bound) in bounds.iter().enumerate() {
+            let top = bound.origin.y.as_f32();
+            let bottom = top + bound.size.height.as_f32();
+            if y < top {
+                return Some(index);
+            }
+            if y <= bottom {
+                return Some(index);
+            }
+        }
+        Some(bounds.len() - 1)
+    }
+
+    fn begin_selection_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.lines.is_empty() {
+            self.selection = None;
+            self.selection_anchor = None;
+            self.selecting = false;
+            return;
+        }
+        let Some(index) = self.line_at_position(position) else {
+            return;
+        };
+        self.selection_anchor = Some(index);
+        self.selection = Some((index, index));
+        self.selecting = true;
+        self.live_mode = false;
+        self.copy_notice = None;
+        cx.notify();
+    }
+
+    fn update_selection_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        let Some(anchor) = self.selection_anchor else {
+            return;
+        };
+        let Some(head) = self.line_at_position(position) else {
+            return;
+        };
+        let range = if anchor <= head {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        if self.selection != Some(range) {
+            self.selection = Some(range);
+            cx.notify();
+        }
+    }
+
+    fn finish_selection(&mut self, _cx: &mut Context<Self>) {
+        if self.selecting {
+            self.selecting = false;
+        }
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((start, end)) = self.selection else {
+            return false;
+        };
+        if self.lines.is_empty() {
+            return false;
+        }
+        let end = end.min(self.lines.len() - 1);
+        let start = start.min(end);
+        let text = self.lines[start..=end]
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let count = end - start + 1;
+        self.copy_notice = Some((
+            format!(
+                "Copied {count} {} to clipboard",
+                if count == 1 { "line" } else { "lines" }
+            ),
+            Instant::now(),
+        ));
+        cx.notify();
+        true
+    }
+
+    fn on_logs_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let primary = modifiers.platform || modifiers.control;
+        let key = keystroke.key.as_str();
+
+        if primary && !modifiers.alt {
+            match key {
+                "=" | "+" | "add" => {
+                    self.adjust_log_font_size(LOG_FONT_STEP, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "-" | "_" | "subtract" => {
+                    self.adjust_log_font_size(-LOG_FONT_STEP, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "0" => {
+                    self.set_log_font_size(DEFAULT_LOG_FONT_SIZE, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "c" => {
+                    if self.copy_selection(cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "a" => {
+                    if !self.lines.is_empty() {
+                        self.selection = Some((0, self.lines.len() - 1));
+                        self.selection_anchor = Some(0);
+                        self.live_mode = false;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key == "escape" {
+            if self.selection.take().is_some() {
+                self.selection_anchor = None;
+                self.selecting = false;
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn on_restart_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.restarting {
+            return;
+        }
+        self.restarting = true;
+        self.action_status = Some((
+            format!("Restarting deployment/{}…", self.service_name),
+            false,
+        ));
+        cx.notify();
+
+        let namespace = self.namespace.clone();
+        let service_name = self.service_name.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { restart_service(&namespace, &service_name) })
+                .await;
+            if result.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2000))
+                    .await;
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.restarting = false;
+                match result {
+                    Ok(message) => {
+                        view.action_status = Some((message, false));
+                        view.start_stream(cx);
+                    }
+                    Err(error) => {
+                        view.action_status = Some((error, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+struct LogsSelectionTracker {
+    entity: WeakEntity<LogsWindow>,
+}
+
+impl Element for LogsSelectionTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(0.0).into();
+        style.size.height = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let entity = self.entity.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, _phase, _window, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let entity = entity.clone();
+            let position = event.position;
+            let _ = entity.update(cx, |this, cx| this.update_selection_to(position, cx));
+        });
+        let entity = self.entity.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, _phase, _window, cx| {
+            if event.button != MouseButton::Left {
+                return;
+            }
+            let entity = entity.clone();
+            let _ = entity.update(cx, |this, cx| this.finish_selection(cx));
+        });
+    }
+}
+
+impl Drop for LogsWindow {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.borrow_mut().take() {
+            let _ = child.kill();
+        }
+    }
+}
+
+impl Render for LogsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tint = namespace_color(&self.namespace);
+        let fresh_copy_notice = self
+            .copy_notice
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(2));
+        let selected_count = self.selection.map(|(start, end)| end - start + 1);
+        let status_line = if let Some((message, _)) = fresh_copy_notice {
+            (message.clone(), rgb(0x6EE7B7))
+        } else if let Some((message, is_error)) = &self.action_status {
+            (
+                message.clone(),
+                if *is_error {
+                    rgb(0xFDA4AF)
+                } else {
+                    rgb(0x6EE7B7)
+                },
+            )
+        } else if let Some(error) = &self.spawn_error {
+            (error.clone(), rgb(0xFDA4AF))
+        } else if let Some(count) = selected_count {
+            (
+                format!(
+                    "{count} {} selected · Ctrl/Cmd+C copies · drag to select",
+                    if count == 1 { "line" } else { "lines" }
+                ),
+                rgb(0x7DD3FC),
+            )
+        } else if !self.live_mode && !self.stream_ended {
+            (
+                "Live paused · click LIVE to follow new logs".to_string(),
+                rgb(WARN_COLOR_LIGHT),
+            )
+        } else if self.stream_ended {
+            ("Log stream ended.".to_string(), rgb(0x94A3B8))
+        } else if let Some(then) = self.last_updated {
+            (
+                format!(
+                    "Streaming · tail {LOG_TAIL_LINES} · updated {}",
+                    ago_text(Instant::now(), then)
+                ),
+                rgb(0x7C8BA5),
+            )
+        } else {
+            ("Connecting to kubectl logs…".to_string(), rgb(0x7C8BA5))
+        };
+        let live_color = if !self.live_mode {
+            rgb(WARN_COLOR_LIGHT)
+        } else if self.stream_ended {
+            rgb(0x94A3B8)
+        } else {
+            rgb(0x34D399)
+        };
+        let live_label = if !self.live_mode {
+            "PAUSED"
+        } else if self.stream_ended {
+            "ENDED"
+        } else {
+            "LIVE"
+        };
+
+        let font_size = self.log_font_size;
+        let log_font_family = self.font_family.clone();
+        let line_height = (font_size * 1.55).round().max(font_size + 3.0);
+        let mut log_list = div().flex().flex_col().gap(px(0.0)).w_full();
+        if self.lines.is_empty() {
+            let (message, color) = if let Some(error) = &self.spawn_error {
+                (error.clone(), rgb(0xFDA4AF))
+            } else if self.stream_ended {
+                ("Log stream ended.".to_string(), rgb(0x94A3B8))
+            } else {
+                ("Waiting for logs…".to_string(), rgb(0x64748B))
+            };
+            log_list = log_list.child(
+                div()
+                    .w_full()
+                    .py(px(24.0))
+                    .flex()
+                    .justify_center()
+                    .child(div().text_size(px(12.0)).text_color(color).child(message)),
+            );
+        } else {
+            let selection = self.selection;
+            for (index, entry) in self.lines.iter().enumerate() {
+                let line_color = if entry.is_error {
+                    rgb(0xFDA4AF)
+                } else {
+                    rgb(0xD7DFEC)
+                };
+                let selected = selection.is_some_and(|(start, end)| index >= start && index <= end);
+                log_list = log_list.child(
+                    div()
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .when(selected, |style| style.bg(rgba(0x38BDF83D)))
+                        .font_family(log_font_family.clone())
+                        .text_size(px(font_size))
+                        .line_height(px(line_height))
+                        .text_color(line_color)
+                        .child(entry.text.clone()),
+                );
+            }
+        }
+        let bounds_slot = self.line_bounds.clone();
+        let log_list = log_list.on_children_prepainted(move |bounds, _, _| {
+            *bounds_slot.borrow_mut() = bounds;
+        });
+        let log_list = log_list.id("log-lines").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                this.begin_selection_at(event.position, cx);
+            }),
+        );
+
+        let restart_label = if self.restarting {
+            "Restarting…"
+        } else {
+            "Restart"
+        };
+        let restart_button = div()
+            .id("restart-service")
+            .flex_none()
+            .h(px(26.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .border_1()
+            .when(!self.restarting, |style| {
+                style.bg(rgba(0xFFFFFF08)).border_color(rgba(0xFFFFFF16))
+            })
+            .when(self.restarting, |style| {
+                style
+                    .bg(rgba(0xFFFFFF05))
+                    .border_color(rgba(0xFFFFFF0F))
+                    .opacity(0.6)
+            })
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgba(0xFFFFFF45)))
+            .on_click(cx.listener(|this, _, _, cx| this.on_restart_clicked(cx)))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if self.restarting {
+                        rgb(0x7C8BA5)
+                    } else {
+                        rgb(0xE2E8F0)
+                    })
+                    .child(restart_label),
+            );
+        let copy_button = selected_count.map(|count| {
+            div()
+                .id("copy-selection")
+                .flex_none()
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .border_1()
+                .bg(rgba(0x38BDF81F))
+                .border_color(rgba(0x38BDF866))
+                .cursor_pointer()
+                .hover(|style| style.border_color(rgba(0x7DD3FCCC)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.copy_selection(cx);
+                }))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xBAE6FD))
+                        .child(format!("Copy {count}")),
+                )
+        });
+
+        div()
+            .id("logs-root")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x04060B))
+            .text_color(rgb(0xE2E8F0))
+            .on_key_down(cx.listener(Self::on_logs_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(LOGS_HEADER_H))
+                    .pl(px(LOGS_HEADER_PAD_LEFT))
+                    .pr(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(0xFFFFFF0B), 0.0),
+                        linear_color_stop(rgba(0xFFFFFF02), 1.0),
+                    ))
+                    .border_b_1()
+                    .border_color(rgba(0xFFFFFF0F))
+                    .child(
+                        div()
+                            .id("logs-titlebar-drag")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, _cx| {
+                                    let mut drag = this.window_drag.borrow_mut();
+                                    drag.reset();
+                                    if event.click_count >= 2 {
+                                        drop(drag);
+                                        #[cfg(not(target_os = "windows"))]
+                                        if !window.is_fullscreen() {
+                                            window.zoom_window();
+                                        }
+                                        #[cfg(target_os = "windows")]
+                                        let _ = window;
+                                        return;
+                                    }
+                                    drag.pending_origin = Some(event.position);
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        drag.pending_screen = Some(cursor_screen_point());
+                                    }
+                                    let _ = &drag;
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(div().size(px(6.0)).rounded_full().bg(tint))
+                                            .child(
+                                                div()
+                                                    .font_family("Menlo")
+                                                    .text_size(px(10.0))
+                                                    .line_height(px(13.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(tint)
+                                                    .child(format!(
+                                                        "{} / deploy/{}",
+                                                        self.namespace, self.service_name
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .line_height(px(14.0))
+                                            .text_color(status_line.1)
+                                            .child(status_line.0),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("live-toggle")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .bg(live_color.opacity(0.12))
+                                    .border_1()
+                                    .border_color(live_color.opacity(0.28))
+                                    .cursor_pointer()
+                                    .hover(|style| style.border_color(live_color.opacity(0.6)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_live_mode(cx);
+                                    }))
+                                    .child(div().size(px(5.0)).rounded_full().bg(live_color))
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(9.0))
+                                            .line_height(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(live_color)
+                                            .child(live_label),
+                                    ),
+                            )
+                            .when_some(copy_button, |row, button| row.child(button))
+                            .child(restart_button),
+                    ),
+            )
+            .child(
+                div()
+                    .id("logs-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|this, _event: &ScrollEvent, _window, cx| {
+                        if this.live_mode {
+                            this.live_mode = false;
+                            cx.notify();
+                        }
+                    }))
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .child(log_list),
+            )
+            .child(WindowDragTracker {
+                state: self.window_drag.clone(),
+            })
+            .child(LogsSelectionTracker {
+                entity: cx.weak_entity(),
+            })
     }
 }
 
@@ -3117,6 +5343,182 @@ mod layout_tests {
         // to round to 349.5px and wrap the third card onto its own row.
         assert_eq!(grid_card_width(1076.0, 3), 349.0);
         assert!(3.0 * 349.0 + 2.0 * GRID_GAP <= 1076.0);
+    }
+
+    #[test]
+    fn layout_cards_packs_mixed_sizes_without_overlap() {
+        let sizes = [
+            CardSize::Compact,
+            CardSize::Large,
+            CardSize::Compact,
+            CardSize::Compact,
+            CardSize::Wide,
+            CardSize::Compact,
+        ];
+        let columns = 4usize;
+        let cell_w = 300.0;
+        let (slots, total_h) = layout_cards(&sizes, columns, cell_w, GRID_GAP, SERVICE_H);
+        assert_eq!(slots.len(), sizes.len());
+        assert_eq!(slots[1].size, CardSize::Large);
+        assert_eq!(slots[1].left, 300.0 + GRID_GAP);
+        assert_eq!(slots[1].top, 0.0);
+        assert_eq!(slots[1].width, 600.0 + GRID_GAP);
+        assert_eq!(slots[1].height, 2.0 * SERVICE_H + GRID_GAP);
+
+        let row_width = columns as f32 * cell_w + (columns - 1) as f32 * GRID_GAP;
+        let mut max_bottom = 0.0f32;
+        for (index, slot) in slots.iter().enumerate() {
+            assert!(slot.left >= 0.0);
+            assert!(slot.left + slot.width <= row_width + 0.001);
+            assert!(slot.top >= 0.0);
+            max_bottom = max_bottom.max(slot.top + slot.height);
+            for (other_index, other) in slots.iter().enumerate().skip(index + 1) {
+                let overlaps_x =
+                    slot.left < other.left + other.width && other.left < slot.left + slot.width;
+                let overlaps_y =
+                    slot.top < other.top + other.height && other.top < slot.top + slot.height;
+                assert!(
+                    !(overlaps_x && overlaps_y),
+                    "cards {index} and {other_index} overlap"
+                );
+            }
+        }
+        assert_eq!(total_h, max_bottom);
+    }
+
+    #[test]
+    fn layout_cards_handles_single_column_and_empty_grid() {
+        let (slots, total_h) = layout_cards(
+            &[CardSize::Wide, CardSize::Large],
+            1,
+            320.0,
+            GRID_GAP,
+            SERVICE_H,
+        );
+        // Wide collapses to compact in one column; Large keeps its extra row.
+        assert_eq!(slots[0].size, CardSize::Compact);
+        assert_eq!(slots[0].width, 320.0);
+        assert_eq!(slots[0].height, SERVICE_H);
+        assert_eq!(slots[1].size, CardSize::Large);
+        assert_eq!(slots[1].width, 320.0);
+        assert_eq!(slots[1].height, 2.0 * SERVICE_H + GRID_GAP);
+        assert_eq!(slots[1].top, SERVICE_H + GRID_GAP);
+        assert_eq!(total_h, 3.0 * SERVICE_H + 2.0 * GRID_GAP);
+
+        let (empty, height) = layout_cards(&[], 3, 320.0, GRID_GAP, SERVICE_H);
+        assert!(empty.is_empty());
+        assert_eq!(height, 0.0);
+    }
+
+    fn test_service(namespace: &str, name: &str) -> ServiceBox {
+        ServiceBox {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            service_type: "ClusterIP".to_string(),
+            pod_keys: Vec::new(),
+            cpu_used_cores: 0.0,
+            memory_used_bytes: 0.0,
+            cpu_limit_cores: None,
+            memory_limit_bytes: None,
+            cpu_request_cores: None,
+            memory_request_bytes: None,
+        }
+    }
+
+    #[test]
+    fn card_order_prefers_saved_order_and_reorders_before_target() {
+        let services = vec![
+            test_service("production", "a"),
+            test_service("production", "b"),
+            test_service("production", "c"),
+            test_service("production", "d"),
+        ];
+        let saved = vec![
+            "production/c".to_string(),
+            "production/removed".to_string(),
+            "production/c".to_string(),
+        ];
+        let mut order = full_card_order(&services, &saved);
+        assert_eq!(
+            order,
+            vec![
+                "production/c".to_string(),
+                "production/a".to_string(),
+                "production/b".to_string(),
+                "production/d".to_string(),
+            ]
+        );
+
+        assert!(move_card_before(&mut order, "production/d", "production/a"));
+        assert_eq!(
+            order,
+            vec![
+                "production/c".to_string(),
+                "production/d".to_string(),
+                "production/a".to_string(),
+                "production/b".to_string(),
+            ]
+        );
+
+        assert!(move_card_before(&mut order, "production/c", "production/a"));
+        assert_eq!(
+            order,
+            vec![
+                "production/d".to_string(),
+                "production/c".to_string(),
+                "production/a".to_string(),
+                "production/b".to_string(),
+            ]
+        );
+
+        assert!(!move_card_before(
+            &mut order,
+            "production/a",
+            "production/a"
+        ));
+        assert!(!move_card_before(
+            &mut order,
+            "production/missing",
+            "production/a"
+        ));
+    }
+
+    #[test]
+    fn resize_drag_snaps_to_size_presets() {
+        let cell_w = 320.0;
+        assert_eq!(
+            resized_card_size(0.0, 0.0, cell_w, SERVICE_H, cell_w, 4),
+            CardSize::Compact
+        );
+        assert_eq!(
+            resized_card_size(cell_w, 0.0, cell_w, SERVICE_H, cell_w, 4),
+            CardSize::Wide
+        );
+        assert_eq!(
+            resized_card_size(0.0, SERVICE_H, cell_w, SERVICE_H, cell_w, 4),
+            CardSize::Large
+        );
+
+        let large_w = 2.0 * cell_w + GRID_GAP;
+        let large_h = 2.0 * SERVICE_H + GRID_GAP;
+        assert_eq!(
+            resized_card_size(0.0, 0.0, large_w, large_h, cell_w, 4),
+            CardSize::Large
+        );
+        assert_eq!(
+            resized_card_size(-cell_w, -SERVICE_H, large_w, large_h, cell_w, 4),
+            CardSize::Compact
+        );
+        assert_eq!(
+            resized_card_size(-100.0, -SERVICE_H, large_w, large_h, cell_w, 4),
+            CardSize::Wide
+        );
+
+        // Single-column windows cannot pick Wide.
+        assert_eq!(
+            resized_card_size(cell_w, 0.0, cell_w, SERVICE_H, cell_w, 1),
+            CardSize::Compact
+        );
     }
 
     #[test]

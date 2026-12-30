@@ -6,6 +6,7 @@ version = 4
 name = "Doven"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "dirs",
  "gpui",
  "gpui_platform",
@@ -14,6 +15,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

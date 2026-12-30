@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::ErrorKind,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, ChildStderr, ChildStdout, Command, Output, Stdio},
     sync::Mutex,
 };
 
@@ -377,6 +377,96 @@ fn run_kubectl_command(args: &[&str]) -> Result<Output, String> {
         "Failed to run kubectl: could not find kubectl; install it (e.g. `winget install Kubernetes.kubectl`) or set KUBECTL_BIN"
             .to_string(),
     )
+}
+
+/// A live `kubectl logs -f` child process with piped stdout/stderr.
+pub struct LogStream {
+    pub child: Child,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+}
+
+fn kubectl_binary_candidates() -> Vec<PathBuf> {
+    if let Some(binary) = std::env::var("KUBECTL_BIN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        return vec![PathBuf::from(binary)];
+    }
+    let mut candidates = Vec::new();
+    if let Some(path) = cached_kubectl_path() {
+        candidates.push(path);
+    }
+    candidates.push(PathBuf::from("kubectl"));
+    for path in kubectl_fallback_paths() {
+        if path.is_file() && !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    candidates
+}
+
+/// Spawns `kubectl -n <namespace> logs -f deploy/<service> --tail=<tail>` with
+/// piped stdio for streaming live logs into the logs window.
+pub fn spawn_service_log_stream(
+    namespace: &str,
+    service_name: &str,
+    tail: usize,
+) -> Result<LogStream, String> {
+    let deploy = format!("deploy/{service_name}");
+    let tail = tail.max(1).to_string();
+    let args = [
+        "logs",
+        deploy.as_str(),
+        "-n",
+        namespace,
+        "-f",
+        "--tail",
+        tail.as_str(),
+    ];
+
+    let mut last_error = String::new();
+    for binary in kubectl_binary_candidates() {
+        let mut command = kubectl_command(&binary, &args);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match command.spawn() {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                if binary.is_absolute() {
+                    set_cached_kubectl_path(&binary);
+                }
+                return Ok(LogStream {
+                    child,
+                    stdout,
+                    stderr,
+                });
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                last_error = error.to_string();
+            }
+            Err(error) => return Err(format!("Failed to run kubectl: {error}")),
+        }
+    }
+    Err(format!(
+        "Failed to run kubectl: {}",
+        if last_error.is_empty() {
+            "could not find kubectl; install it or set KUBECTL_BIN".to_string()
+        } else {
+            last_error
+        }
+    ))
+}
+
+/// Restarts the Deployment backing a service via
+/// `kubectl -n <namespace> rollout restart deployment/<service>`.
+pub fn restart_service(namespace: &str, service_name: &str) -> Result<String, String> {
+    let target = format!("deployment/{service_name}");
+    run_kubectl(&["rollout", "restart", &target, "-n", namespace])
+        .map(|_| format!("Restarted {target}"))
 }
 
 fn kubectl_command(binary: &Path, args: &[&str]) -> Command {
