@@ -4451,7 +4451,12 @@ impl LogsWindow {
         Some(bounds.len() - 1)
     }
 
-    fn begin_selection_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn begin_selection_at(
+        &mut self,
+        position: Point<Pixels>,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.lines.is_empty() {
             self.selection = None;
             self.selection_anchor = None;
@@ -4461,8 +4466,22 @@ impl LogsWindow {
         let Some(index) = self.line_at_position(position) else {
             return;
         };
-        self.selection_anchor = Some(index);
-        self.selection = Some((index, index));
+        if extend {
+            let anchor = self
+                .selection_anchor
+                .or_else(|| self.selection.map(|(start, _)| start))
+                .unwrap_or(index);
+            self.selection_anchor = Some(anchor);
+            let range = if anchor <= index {
+                (anchor, index)
+            } else {
+                (index, anchor)
+            };
+            self.selection = Some(range);
+        } else {
+            self.selection_anchor = Some(index);
+            self.selection = Some((index, index));
+        }
         self.selecting = true;
         self.live_mode = false;
         self.copy_notice = None;
@@ -4726,7 +4745,7 @@ impl Render for LogsWindow {
         } else if let Some(count) = selected_count {
             (
                 format!(
-                    "{count} {} selected · Ctrl/Cmd+C copies · drag to select",
+                    "{count} {} selected · Ctrl/Cmd+C copies · drag or Shift+click to extend",
                     if count == 1 { "line" } else { "lines" }
                 ),
                 rgb(0x7DD3FC),
@@ -4816,7 +4835,7 @@ impl Render for LogsWindow {
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
-                this.begin_selection_at(event.position, cx);
+                this.begin_selection_at(event.position, event.modifiers.shift, cx);
             }),
         );
 
