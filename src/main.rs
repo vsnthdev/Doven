@@ -4539,21 +4539,59 @@ impl LogsWindow {
         self.lines.push(LogEntry { text, is_error });
         if self.lines.len() > LOG_MAX_LINES {
             let excess = self.lines.len() - LOG_MAX_LINES;
-            self.lines.drain(..excess);
-            if let Some((start, end)) = self.selection {
-                if end < excess {
-                    self.selection = None;
-                    self.selection_anchor = None;
-                } else {
-                    self.selection = Some((start.saturating_sub(excess), end - excess));
-                    self.selection_anchor = self
-                        .selection_anchor
-                        .map(|anchor| anchor.saturating_sub(excess));
-                }
-            }
+            // While paused, removing old lines from the top would shift the
+            // content under the viewport; compensate the scroll offset by the
+            // removed height so the line the user is reading stays put.
+            self.drop_old_lines(excess, !self.live_mode);
         }
         if self.live_mode {
             self.scroll.scroll_to_bottom();
+        }
+    }
+
+    fn drop_old_lines(&mut self, excess: usize, preserve_scroll: bool) {
+        if excess == 0 || excess >= self.lines.len() {
+            return;
+        }
+        let removed_height = {
+            let mut bounds = self.line_bounds.borrow_mut();
+            let available = excess.min(bounds.len());
+            let mut height: f32 = bounds
+                .iter()
+                .take(available)
+                .map(|bound| bound.size.height.as_f32())
+                .sum();
+            // Keep the cached heights aligned with the remaining lines when
+            // several chunks are trimmed before the next layout pass.
+            bounds.drain(..available);
+            if preserve_scroll && available < excess {
+                let fallback = if available > 0 {
+                    height / available as f32
+                } else {
+                    (self.log_font_size * 1.55)
+                        .round()
+                        .max(self.log_font_size + 3.0)
+                };
+                height += fallback * (excess - available) as f32;
+            }
+            height
+        };
+        if preserve_scroll && removed_height > 0.0 {
+            let offset = self.scroll.offset();
+            self.scroll
+                .set_offset(point(offset.x, offset.y + px(removed_height)));
+        }
+        self.lines.drain(..excess);
+        if let Some((start, end)) = self.selection {
+            if end < excess {
+                self.selection = None;
+                self.selection_anchor = None;
+            } else {
+                self.selection = Some((start.saturating_sub(excess), end - excess));
+                self.selection_anchor = self
+                    .selection_anchor
+                    .map(|anchor| anchor.saturating_sub(excess));
+            }
         }
     }
 
