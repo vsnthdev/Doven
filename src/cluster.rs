@@ -386,6 +386,171 @@ pub struct LogStream {
     pub stderr: Option<ChildStderr>,
 }
 
+/// A pod currently backing a service, with the restart count used to detect
+/// container restarts while a log stream is already attached.
+#[derive(Debug, Clone)]
+pub struct ServicePod {
+    pub name: String,
+    pub restart_count: u32,
+}
+
+fn fallback_pods(fallback_pods: &[String]) -> Vec<ServicePod> {
+    fallback_pods
+        .iter()
+        .filter_map(|pod_key| {
+            let name = pod_key
+                .split_once('/')
+                .map(|(_, name)| name)
+                .unwrap_or(pod_key.as_str());
+            (!name.is_empty()).then(|| ServicePod {
+                name: name.to_string(),
+                restart_count: 0,
+            })
+        })
+        .collect()
+}
+
+/// Lists all pods currently matched by a Service's selector (including pods
+/// that are still terminating during a rollout, so their final logs are
+/// captured alongside the new pods). Falls back to the provided pod names when
+/// the Service has no selector or lookup fails.
+pub fn discover_service_pods(
+    namespace: &str,
+    service_name: &str,
+    fallback_pod_keys: &[String],
+) -> Result<Vec<ServicePod>, String> {
+    #[derive(Deserialize)]
+    struct ServiceObject {
+        spec: Option<ServiceSpec>,
+    }
+    #[derive(Deserialize)]
+    struct ServiceSpec {
+        selector: Option<BTreeMap<String, String>>,
+    }
+    #[derive(Deserialize)]
+    struct PodList {
+        #[serde(default)]
+        items: Vec<PodItem>,
+    }
+    #[derive(Deserialize)]
+    struct PodItem {
+        metadata: PodMetadata,
+        #[serde(default)]
+        status: PodStatus,
+    }
+    #[derive(Deserialize)]
+    struct PodMetadata {
+        name: String,
+        #[serde(default, rename = "creationTimestamp")]
+        creation_timestamp: String,
+    }
+    #[derive(Deserialize, Default)]
+    struct PodStatus {
+        #[serde(default)]
+        phase: String,
+        #[serde(default, rename = "containerStatuses")]
+        container_statuses: Vec<ContainerStatus>,
+    }
+    #[derive(Deserialize)]
+    struct ContainerStatus {
+        #[serde(default, rename = "restartCount")]
+        restart_count: u32,
+    }
+
+    let fallback = fallback_pods(fallback_pod_keys);
+    let service_raw = match run_kubectl(&[
+        "get",
+        &format!("service/{service_name}"),
+        "-n",
+        namespace,
+        "-o",
+        "json",
+    ]) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return if fallback.is_empty() {
+                Err(format!(
+                    "Could not find service {service_name} in namespace {namespace}: {error}"
+                ))
+            } else {
+                Ok(fallback)
+            };
+        }
+    };
+    let service: ServiceObject = match serde_json::from_str(&service_raw) {
+        Ok(service) => service,
+        Err(_) => return Ok(fallback),
+    };
+    let selector = match service.spec.and_then(|spec| spec.selector) {
+        Some(selector) if !selector.is_empty() => selector,
+        _ => return Ok(fallback),
+    };
+    let selector = selector
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let pods_raw = run_kubectl(&[
+        "get", "pods", "-n", namespace, "-l", &selector, "-o", "json",
+    ])?;
+    let pods: PodList = serde_json::from_str(&pods_raw)
+        .map_err(|error| format!("Could not parse pods for {service_name}: {error}"))?;
+    let mut pods: Vec<(String, String, u32)> = pods
+        .items
+        .into_iter()
+        .filter(|pod| !matches!(pod.status.phase.as_str(), "Succeeded" | "Failed"))
+        .map(|pod| {
+            let restart_count = pod
+                .status
+                .container_statuses
+                .iter()
+                .map(|status| status.restart_count)
+                .sum();
+            (
+                pod.metadata.creation_timestamp,
+                pod.metadata.name,
+                restart_count,
+            )
+        })
+        .filter(|(_, name, _)| !name.is_empty())
+        .collect();
+    pods.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let pods: Vec<ServicePod> = pods
+        .into_iter()
+        .map(|(_, name, restart_count)| ServicePod {
+            name,
+            restart_count,
+        })
+        .collect();
+    if pods.is_empty() {
+        Ok(fallback)
+    } else {
+        Ok(pods)
+    }
+}
+
+/// Finds which workload kind owns a service name. Services are usually backed
+/// by Deployments, but some (like the database) are StatefulSets or DaemonSets.
+fn resolve_workload_target(namespace: &str, service_name: &str) -> Option<String> {
+    for kind in ["deployment", "statefulset", "daemonset"] {
+        let target = format!("{kind}/{service_name}");
+        if let Ok(output) = run_kubectl(&[
+            "get",
+            &target,
+            "-n",
+            namespace,
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ]) {
+            if !output.trim().is_empty() {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
 fn kubectl_binary_candidates() -> Vec<PathBuf> {
     if let Some(binary) = std::env::var("KUBECTL_BIN")
         .ok()
@@ -406,18 +571,18 @@ fn kubectl_binary_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-/// Spawns `kubectl -n <namespace> logs -f deploy/<service> --tail=<tail>` with
-/// piped stdio for streaming live logs into the logs window.
-pub fn spawn_service_log_stream(
+/// Spawns `kubectl -n <namespace> logs -f pod/<pod> --tail=<tail>` with piped
+/// stdio for streaming a single pod's live logs into the logs window.
+pub fn spawn_pod_log_stream(
     namespace: &str,
-    service_name: &str,
+    pod_name: &str,
     tail: usize,
 ) -> Result<LogStream, String> {
-    let deploy = format!("deploy/{service_name}");
+    let target = format!("pod/{pod_name}");
     let tail = tail.max(1).to_string();
     let args = [
         "logs",
-        deploy.as_str(),
+        target.as_str(),
         "-n",
         namespace,
         "-f",
@@ -461,10 +626,14 @@ pub fn spawn_service_log_stream(
     ))
 }
 
-/// Restarts the Deployment backing a service via
-/// `kubectl -n <namespace> rollout restart deployment/<service>`.
+/// Restarts the workload backing a service via
+/// `kubectl -n <namespace> rollout restart <workload-kind>/<service>`.
 pub fn restart_service(namespace: &str, service_name: &str) -> Result<String, String> {
-    let target = format!("deployment/{service_name}");
+    let Some(target) = resolve_workload_target(namespace, service_name) else {
+        return Err(format!(
+            "Could not find a deployment, statefulset, or daemonset for {service_name} in namespace {namespace}"
+        ));
+    };
     run_kubectl(&["rollout", "restart", &target, "-n", namespace])
         .map(|_| format!("Restarted {target}"))
 }

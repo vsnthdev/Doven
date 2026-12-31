@@ -7,13 +7,14 @@ use std::{
     io::{BufRead, BufReader},
     process::Child,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use cluster::{
-    ClusterSnapshot, LogStream, ServiceBox, current_context, fetch_cluster_snapshot,
-    format_cpu_cores, format_cpu_limit, format_cpu_used, format_memory_total, format_memory_used,
-    format_percent, restart_service, spawn_service_log_stream,
+    ClusterSnapshot, LogStream, ServiceBox, current_context, discover_service_pods,
+    fetch_cluster_snapshot, format_cpu_cores, format_cpu_limit, format_cpu_used,
+    format_memory_total, format_memory_used, format_percent, restart_service, spawn_pod_log_stream,
 };
 use config::{CardSize, Config};
 use gpui::{
@@ -353,7 +354,13 @@ impl ClusterDashboard {
         }
     }
 
-    fn open_logs_window(&mut self, namespace: &str, service_name: &str, cx: &mut Context<Self>) {
+    fn open_logs_window(
+        &mut self,
+        namespace: &str,
+        service_name: &str,
+        pod_keys: &[String],
+        cx: &mut Context<Self>,
+    ) {
         let key = format!("{namespace}/{service_name}");
         let existing = self.log_windows.borrow().get(&key).copied();
         if let Some(existing) = existing {
@@ -386,6 +393,7 @@ impl ClusterDashboard {
         });
         let namespace_owned = namespace.to_string();
         let service_owned = service_name.to_string();
+        let pods = pod_keys.to_vec();
         let logs_config = self.config.clone();
         let font_family = logs_config.borrow().log_font_family().to_string();
         let text_size = logs_config.borrow().log_font_size();
@@ -403,6 +411,7 @@ impl ClusterDashboard {
                     LogsWindow::new(
                         namespace_owned,
                         service_owned,
+                        pods,
                         font_family,
                         text_size,
                         logs_config,
@@ -2917,6 +2926,7 @@ fn service_card(
     let resize_key = key.clone();
     let log_namespace = namespace.clone();
     let log_service = name.clone();
+    let log_pods = pod_keys.clone();
     let mut root = div()
         .id(SharedString::from(format!("card-{key}")))
         .relative()
@@ -2984,7 +2994,7 @@ fn service_card(
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             if this.config.borrow().layout_locked() {
-                this.open_logs_window(&log_namespace, &log_service, cx);
+                this.open_logs_window(&log_namespace, &log_service, &log_pods, cx);
             }
         }))
         .child(content);
@@ -4193,6 +4203,7 @@ impl Render for ClusterDashboard {
 
 const LOG_TAIL_LINES: usize = 100;
 const LOG_MAX_LINES: usize = 2000;
+const LOG_POD_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const DEFAULT_LOG_FONT_SIZE: f32 = 11.0;
 const MIN_LOG_FONT_SIZE: f32 = 8.0;
 const MAX_LOG_FONT_SIZE: f32 = 22.0;
@@ -4202,13 +4213,20 @@ const LOGS_HEADER_H: f32 = 38.0;
 #[cfg(not(target_os = "macos"))]
 const LOGS_HEADER_H: f32 = 58.0;
 #[cfg(target_os = "macos")]
-const LOGS_HEADER_PAD_LEFT: f32 = TRAFFIC_LIGHT_INSET;
+const LOGS_HEADER_PAD_LEFT: f32 = TRAFFIC_LIGHT_INSET + 20.0;
 #[cfg(not(target_os = "macos"))]
 const LOGS_HEADER_PAD_LEFT: f32 = 16.0;
 
-enum LogChunk {
-    Stdout(String),
-    Stderr(String),
+struct LogChunk {
+    pod: String,
+    line: String,
+    is_error: bool,
+}
+
+struct PodStream {
+    child: Child,
+    restart_count: u32,
+    saw_output: bool,
 }
 
 struct LogEntry {
@@ -4216,10 +4234,12 @@ struct LogEntry {
     is_error: bool,
 }
 
-/// Independent window showing a live `kubectl logs -f deploy/<service>` stream.
+/// Independent window showing live `kubectl logs -f` streams from every pod
+/// backing a service, with each line prefixed by its pod name.
 struct LogsWindow {
     namespace: String,
     service_name: String,
+    pods: Vec<String>,
     font_family: String,
     config: Rc<RefCell<Config>>,
     lines: Vec<LogEntry>,
@@ -4227,7 +4247,7 @@ struct LogsWindow {
     spawn_error: Option<String>,
     last_updated: Option<Instant>,
     scroll: ScrollHandle,
-    child: Rc<RefCell<Option<Child>>>,
+    children: Rc<RefCell<HashMap<String, PodStream>>>,
     stream_generation: u64,
     restarting: bool,
     action_status: Option<(String, bool)>,
@@ -4246,6 +4266,7 @@ impl LogsWindow {
     fn new(
         namespace: String,
         service_name: String,
+        pods: Vec<String>,
         font_family: String,
         text_size: f32,
         config: Rc<RefCell<Config>>,
@@ -4254,6 +4275,7 @@ impl LogsWindow {
         let mut view = Self {
             namespace,
             service_name,
+            pods,
             font_family,
             config,
             lines: Vec::new(),
@@ -4261,7 +4283,7 @@ impl LogsWindow {
             spawn_error: None,
             last_updated: None,
             scroll: ScrollHandle::new(),
-            child: Rc::new(RefCell::new(None)),
+            children: Rc::new(RefCell::new(HashMap::new())),
             stream_generation: 0,
             restarting: false,
             action_status: None,
@@ -4290,8 +4312,11 @@ impl LogsWindow {
     }
 
     fn start_stream(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut child) = self.child.borrow_mut().take() {
-            let _ = child.kill();
+        {
+            let mut children = self.children.borrow_mut();
+            for (_, mut stream) in children.drain() {
+                let _ = stream.child.kill();
+            }
         }
         self.stream_generation = self.stream_generation.wrapping_add(1);
         let generation = self.stream_generation;
@@ -4304,82 +4329,210 @@ impl LogsWindow {
         self.selecting = false;
         self.scroll.scroll_to_bottom();
 
-        match spawn_service_log_stream(&self.namespace, &self.service_name, LOG_TAIL_LINES) {
-            Ok(LogStream {
-                child,
-                stdout,
-                stderr,
-            }) => {
-                *self.child.borrow_mut() = Some(child);
-                let (tx, rx) = async_channel::unbounded::<LogChunk>();
-                if let Some(stdout) = stdout {
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        for line in BufReader::new(stdout).lines() {
-                            match line {
-                                Ok(line) => {
-                                    if tx.send_blocking(LogChunk::Stdout(line)).is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    });
-                }
-                if let Some(stderr) = stderr {
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        for line in BufReader::new(stderr).lines() {
-                            match line {
-                                Ok(line) => {
-                                    if tx.send_blocking(LogChunk::Stderr(line)).is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    });
-                }
-                drop(tx);
+        let namespace = self.namespace.clone();
+        let service_name = self.service_name.clone();
+        let fallback_pods = self.pods.clone();
+        let (tx, rx) = async_channel::unbounded::<LogChunk>();
+        let seen_pods: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
 
-                cx.spawn(async move |this, cx| {
-                    while let Ok(chunk) = rx.recv().await {
-                        let alive = this.update(cx, |view, cx| {
-                            if view.stream_generation != generation {
-                                return;
+        // Receiver: one foreground task appends chunks from every pod stream.
+        cx.spawn(async move |this, cx| {
+            while let Ok(chunk) = rx.recv().await {
+                let alive = this.update(cx, |view, cx| {
+                    if view.stream_generation != generation {
+                        return;
+                    }
+                    view.push_log_chunk(chunk);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        // Manager: polls the Service's pods, starts a stream per pod, and
+        // stops streams for pods that disappeared.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let alive = this.update(cx, |view, _| view.stream_generation == generation);
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+                let ns = namespace.clone();
+                let svc = service_name.clone();
+                let fallback = fallback_pods.clone();
+                let discovered = cx
+                    .background_spawn(async move { discover_service_pods(&ns, &svc, &fallback) })
+                    .await;
+
+                let continue_loop = this.update(cx, |view, cx| {
+                    if view.stream_generation != generation {
+                        return false;
+                    }
+                    match discovered {
+                        Ok(pods) => {
+                            let mut pod_error: Option<String> = None;
+                            {
+                                let mut children = view.children.borrow_mut();
+                                let pod_names: Vec<&str> =
+                                    pods.iter().map(|pod| pod.name.as_str()).collect();
+                                let removed: Vec<String> = children
+                                    .keys()
+                                    .filter(|name| !pod_names.contains(&name.as_str()))
+                                    .cloned()
+                                    .collect();
+                                for pod in removed {
+                                    if let Some(mut stream) = children.remove(&pod) {
+                                        let _ = stream.child.kill();
+                                    }
+                                    seen_pods.lock().unwrap().remove(&pod);
+                                }
+                                for pod in &pods {
+                                    let needs_spawn = match children.get_mut(&pod.name) {
+                                        Some(stream) => {
+                                            stream.saw_output = stream.saw_output
+                                                || seen_pods
+                                                    .lock()
+                                                    .unwrap()
+                                                    .contains_key(&pod.name);
+                                            match stream.child.try_wait() {
+                                                Ok(None) => false,
+                                                Ok(Some(status)) => {
+                                                    if status.success() {
+                                                        pod.restart_count != stream.restart_count
+                                                    } else {
+                                                        !stream.saw_output
+                                                            || pod.restart_count
+                                                                != stream.restart_count
+                                                    }
+                                                }
+                                                Err(_) => true,
+                                            }
+                                        }
+                                        None => true,
+                                    };
+                                    if !needs_spawn {
+                                        continue;
+                                    }
+                                    if let Some(mut old) = children.remove(&pod.name) {
+                                        let _ = old.child.kill();
+                                    }
+                                    seen_pods.lock().unwrap().remove(&pod.name);
+                                    match spawn_pod_log_stream(
+                                        &view.namespace,
+                                        &pod.name,
+                                        LOG_TAIL_LINES,
+                                    ) {
+                                        Ok(LogStream {
+                                            child,
+                                            stdout,
+                                            stderr,
+                                        }) => {
+                                            children.insert(
+                                                pod.name.clone(),
+                                                PodStream {
+                                                    child,
+                                                    restart_count: pod.restart_count,
+                                                    saw_output: false,
+                                                },
+                                            );
+                                            if let Some(stdout) = stdout {
+                                                let tx = tx.clone();
+                                                let pod_name = pod.name.clone();
+                                                let seen = seen_pods.clone();
+                                                std::thread::spawn(move || {
+                                                    for line in BufReader::new(stdout).lines() {
+                                                        match line {
+                                                            Ok(line) => {
+                                                                seen.lock()
+                                                                    .unwrap()
+                                                                    .insert(pod_name.clone(), true);
+                                                                if tx
+                                                                    .send_blocking(LogChunk {
+                                                                        pod: pod_name.clone(),
+                                                                        line,
+                                                                        is_error: false,
+                                                                    })
+                                                                    .is_err()
+                                                                {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            if let Some(stderr) = stderr {
+                                                let tx = tx.clone();
+                                                let pod_name = pod.name.clone();
+                                                std::thread::spawn(move || {
+                                                    for line in BufReader::new(stderr).lines() {
+                                                        match line {
+                                                            Ok(line) => {
+                                                                if tx
+                                                                    .send_blocking(LogChunk {
+                                                                        pod: pod_name.clone(),
+                                                                        line,
+                                                                        is_error: true,
+                                                                    })
+                                                                    .is_err()
+                                                                {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        Err(error) => {
+                                            pod_error = Some(error);
+                                        }
+                                    }
+                                }
                             }
-                            view.push_log_chunk(chunk);
-                            cx.notify();
-                        });
-                        if alive.is_err() {
-                            return;
+                            view.stream_ended = view.children.borrow().is_empty();
+                            view.spawn_error = if view.stream_ended { pod_error } else { None };
+                        }
+                        Err(error) => {
+                            view.stream_ended = view.children.borrow().is_empty();
+                            if view.stream_ended {
+                                view.spawn_error = Some(error);
+                            }
                         }
                     }
-                    let _ = this.update(cx, |view, cx| {
-                        if view.stream_generation != generation {
-                            return;
-                        }
-                        view.stream_ended = true;
-                        cx.notify();
-                    });
-                })
-                .detach();
+                    cx.notify();
+                    true
+                });
+                if !matches!(continue_loop, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(LOG_POD_POLL_INTERVAL).await;
             }
-            Err(error) => {
-                self.spawn_error = Some(error);
-                self.stream_ended = true;
-            }
-        }
+        })
+        .detach();
     }
 
     fn push_log_chunk(&mut self, chunk: LogChunk) {
-        let (text, is_error) = match chunk {
-            LogChunk::Stdout(line) => (line, false),
-            LogChunk::Stderr(line) => (line, true),
-        };
-        if !is_error && text.trim().is_empty() {
+        let LogChunk {
+            pod,
+            line,
+            is_error,
+        } = chunk;
+        if !is_error && line.trim().is_empty() {
+            return;
+        }
+        let text = format!("{pod} | {line}");
+        if is_error
+            && self
+                .lines
+                .last()
+                .is_some_and(|last| last.is_error && last.text == text)
+        {
             return;
         }
         self.last_updated = Some(Instant::now());
@@ -4410,6 +4563,21 @@ impl LogsWindow {
             self.scroll.scroll_to_bottom();
         }
         cx.notify();
+    }
+
+    fn is_scrolled_to_bottom(&self) -> bool {
+        let offset = self.scroll.offset();
+        let max = self.scroll.max_offset();
+        max.y.as_f32() <= 0.5 || offset.y.as_f32() <= -max.y.as_f32() + 2.0
+    }
+
+    fn resume_live_if_at_bottom(&mut self) -> bool {
+        if !self.live_mode && self.is_scrolled_to_bottom() {
+            self.live_mode = true;
+            true
+        } else {
+            false
+        }
     }
 
     fn set_log_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
@@ -4608,10 +4776,7 @@ impl LogsWindow {
             return;
         }
         self.restarting = true;
-        self.action_status = Some((
-            format!("Restarting deployment/{}…", self.service_name),
-            false,
-        ));
+        self.action_status = Some((format!("Restarting {}…", self.service_name), false));
         cx.notify();
 
         let namespace = self.namespace.clone();
@@ -4715,8 +4880,8 @@ impl Element for LogsSelectionTracker {
 
 impl Drop for LogsWindow {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.borrow_mut().take() {
-            let _ = child.kill();
+        for (_, mut stream) in self.children.borrow_mut().drain() {
+            let _ = stream.child.kill();
         }
     }
 }
@@ -4724,6 +4889,7 @@ impl Drop for LogsWindow {
 impl Render for LogsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tint = namespace_color(&self.namespace);
+        let active_pods = self.children.borrow().len();
         let fresh_copy_notice = self
             .copy_notice
             .as_ref()
@@ -4752,11 +4918,14 @@ impl Render for LogsWindow {
             )
         } else if !self.live_mode && !self.stream_ended {
             (
-                "Live paused · click LIVE to follow new logs".to_string(),
+                "Live paused · scroll to bottom or click LIVE to follow".to_string(),
                 rgb(WARN_COLOR_LIGHT),
             )
         } else if self.stream_ended {
-            ("Log stream ended.".to_string(), rgb(0x94A3B8))
+            (
+                "Reconnecting to latest pod…".to_string(),
+                rgb(WARN_COLOR_LIGHT),
+            )
         } else if let Some(then) = self.last_updated {
             (
                 format!(
@@ -4771,14 +4940,14 @@ impl Render for LogsWindow {
         let live_color = if !self.live_mode {
             rgb(WARN_COLOR_LIGHT)
         } else if self.stream_ended {
-            rgb(0x94A3B8)
+            rgb(WARN_COLOR_LIGHT)
         } else {
             rgb(0x34D399)
         };
         let live_label = if !self.live_mode {
             "PAUSED"
         } else if self.stream_ended {
-            "ENDED"
+            "SYNCING"
         } else {
             "LIVE"
         };
@@ -4791,7 +4960,7 @@ impl Render for LogsWindow {
             let (message, color) = if let Some(error) = &self.spawn_error {
                 (error.clone(), rgb(0xFDA4AF))
             } else if self.stream_ended {
-                ("Log stream ended.".to_string(), rgb(0x94A3B8))
+                ("Reconnecting to latest pod…".to_string(), rgb(0x94A3B8))
             } else {
                 ("Waiting for logs…".to_string(), rgb(0x64748B))
             };
@@ -4990,8 +5159,21 @@ impl Render for LogsWindow {
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(tint)
                                                     .child(format!(
-                                                        "{} / deploy/{}",
-                                                        self.namespace, self.service_name
+                                                        "{} / {}{}",
+                                                        self.namespace,
+                                                        self.service_name,
+                                                        if active_pods == 0 {
+                                                            String::new()
+                                                        } else {
+                                                            format!(
+                                                                " · {active_pods} {}",
+                                                                if active_pods == 1 {
+                                                                    "pod"
+                                                                } else {
+                                                                    "pods"
+                                                                }
+                                                            )
+                                                        }
                                                     )),
                                             ),
                                     )
@@ -5051,11 +5233,22 @@ impl Render for LogsWindow {
                     .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .on_scroll(cx.listener(|this, _event: &ScrollEvent, _window, cx| {
+                    .on_scroll(cx.listener(|this, _event: &ScrollEvent, window, cx| {
                         if this.live_mode {
                             this.live_mode = false;
                             cx.notify();
                         }
+                        // The scroll offset is updated after listeners run, so
+                        // re-check on the next frame whether the user landed at
+                        // the absolute bottom (which resumes live mode).
+                        let entity = cx.weak_entity();
+                        window.on_next_frame(move |_window, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                if this.resume_live_if_at_bottom() {
+                                    cx.notify();
+                                }
+                            });
+                        });
                     }))
                     .px(px(12.0))
                     .py(px(12.0))
