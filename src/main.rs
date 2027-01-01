@@ -99,6 +99,7 @@ const TRAFFIC_LIGHT_INSET: f32 = 64.0;
 const TRAFFIC_LIGHT_INSET: f32 = 0.0;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const STARTUP_ERROR_GRACE: Duration = Duration::from_secs(2);
 const UI_TICK: Duration = Duration::from_millis(500);
 const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const DRAG_THRESHOLD_PX: f64 = 4.0;
@@ -3268,11 +3269,17 @@ impl Render for ClusterDashboard {
         let filter = self.filter.clone();
         let layout_locked = self.config.borrow().layout_locked();
         let snapshot = self.snapshot.as_ref();
+        // Hide transient first-poll failures (e.g. while kubectl starts) for a
+        // short grace period instead of flashing the full error panel.
+        let error_for_display = self
+            .error
+            .clone()
+            .filter(|_| snapshot.is_some() || self.started_at.elapsed() >= STARTUP_ERROR_GRACE);
 
         // --- Header copy ------------------------------------------------------
         let (context_label, subtitle, subtitle_color) = match snapshot {
             Some(snap) => {
-                let (subtitle, color) = if let Some(error) = &self.error {
+                let (subtitle, color) = if let Some(error) = &error_for_display {
                     (
                         format!(
                             "Refresh failed · {} · retrying in {}s",
@@ -3295,7 +3302,7 @@ impl Render for ClusterDashboard {
                 (snap.context.clone(), subtitle, color)
             }
             None => {
-                if let Some(error) = &self.error {
+                if let Some(error) = &error_for_display {
                     (
                         "disconnected".to_string(),
                         format!("kubectl error · {}", truncate_text(error, 86)),
@@ -3897,7 +3904,7 @@ impl Render for ClusterDashboard {
                 }
             }
             None => {
-                if let Some(error) = self.error.clone() {
+                if let Some(error) = error_for_display.clone() {
                     grid_area = grid_area.child(error_panel(error));
                 } else {
                     let mut skeletons = div()

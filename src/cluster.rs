@@ -638,9 +638,48 @@ pub fn restart_service(namespace: &str, service_name: &str) -> Result<String, St
         .map(|_| format!("Restarted {target}"))
 }
 
+/// GUI apps launched from Finder have a minimal PATH that omits Homebrew and
+/// other common install locations, which breaks kubectl credential plugins like
+/// `doctl`. Augment PATH with the usual user tool directories.
+fn kubectl_path_env() -> Option<std::ffi::OsString> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        let mut extra = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            extra.push(home.join(".local/bin"));
+            extra.push(home.join("bin"));
+        }
+        for dir in extra {
+            if dir.is_dir() && !paths.contains(&dir) {
+                paths.push(dir);
+            }
+        }
+        std::env::join_paths(paths).ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        None
+    }
+}
+
 fn kubectl_command(binary: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(binary);
     command.args(args);
+    if let Some(path) = kubectl_path_env() {
+        command.env("PATH", path);
+    }
     // kubectl is a console binary; without this a console window flashes on
     // every poll from the Windows GUI app.
     #[cfg(target_os = "windows")]
